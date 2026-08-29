@@ -103,6 +103,7 @@ H3_WEIGHT_MIRROR_ENDPOINT=https://hf-mirror.com
 H3_WEIGHT_MANIFEST=/etc/astra/h3/weight-manifest.json
 H3_WEIGHT_ROOT=/var/lib/astra/h3/weights
 H3_WEIGHT_ALLOWED_HOSTS=hf-mirror.com,cdn-lfs.hf-mirror.com,cdn.hf.co,cdn-lfs.hf.co,xethub.hf.co
+H3_WEIGHT_DOWNLOAD_PROBE_ONLY=false
 NO_PROXY=127.0.0.1,localhost,worker-control-api
 H3_COMFYUI_COMMAND_JSON=["python3","/opt/comfyui/main.py","--listen","127.0.0.1","--port","8188"]
 H3_SMOKE_EXECUTION_ENABLED=true
@@ -117,7 +118,20 @@ H3_WEIGHT_ROOT=/var/lib/astra/h3/weights
 
 此时 Provider 预热先把内部 Weight Artifact 挂载或下载到同一 `H3_WEIGHT_ROOT`，Model App 只做本地哈希校验。`HF_ENDPOINT` 和代理配置不得进入稳定 Replica 的 NetworkPolicy、Secret 或日志。
 
-### 4.2 启动序列
+`MODEL_APP_RELEASE` 虽然是 H3 Model App 启动所需的运行时变量，但由 Rollout Controller 从当前 Release 自动注入，不由模型方在 Release 环境变量中填写。平台会将同一个实际 Release ID 注入 `MODEL_APP_RELEASE` 和 `WORKER_RELEASE_ID`；手工填写占位值或其他 ID 会触发 `model_app_release_mismatch`。`WORKER_*` 变量同样属于每个 Replica 的平台注入值。
+
+### 4.2 权重下载探测
+
+需要验证公网/镜像下载链路时，使用隔离测试实例并显式设置：
+
+```text
+H3_RUNTIME_WEIGHT_DOWNLOAD_ENABLED=true
+H3_WEIGHT_DOWNLOAD_PROBE_ONLY=true
+```
+
+该模式强制重新下载清单中的所有权重，逐项校验字节数和 SHA-256；它只运行 Weight Bootstrap，成功后退出 0，不启动 ComfyUI、Model App 或 Worker Agent。每个阶段的 JSON 日志直接输出到算力平台容器 stdout/stderr：`weight_check_started`、`weight_download_started`、`weight_download_progress`、`weight_download_attempt_failed`、`weight_verified`、`weight_bootstrap_ready` 和 `weight_download_probe_complete`。日志只包含权重名、相对目标、大小、尝试次数和源域名，不包含完整 URL、签名参数、Token 或代理凭证，下载明细不回传控制面。探测失败以 78 退出并保留明确错误码；探测实例完成后应立即回收，避免持续计费。
+
+### 4.3 启动序列
 
 ```mermaid
 sequenceDiagram
@@ -147,7 +161,7 @@ sequenceDiagram
 
 下载器必须具备：文件锁、有限重试、断点续传、临时文件清理、磁盘配额、TLS 校验、重定向白名单和不记录完整签名 URL。哈希或大小不匹配直接 quarantine 并阻止就绪；不得在失败后自动换成 `main`、相似权重或官方 Ref2VA UNET。
 
-### 4.3 网络和持久化注意
+### 4.4 网络和持久化注意
 
 - 运行时下载发生在远端 Provider 实例，不发生在本机 Mac，也不发生在 OCI build 阶段。
 - 权重卷必须独立于容器 writable layer，并按 digest 分目录；滚动发布可复用已验证缓存。
