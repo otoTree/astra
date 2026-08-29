@@ -12,6 +12,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 ENV ASTRA_H3_RUNTIME_VERSION=${ASTRA_H3_RUNTIME_VERSION} \
     H3_RUNTIME_WEIGHT_DOWNLOAD_ENABLED=false \
+    H3_WEIGHT_DOWNLOAD_PROBE_ONLY=false \
     H3_WEIGHT_DOWNLOAD_MAX_RETRIES=2 \
     H3_WEIGHT_MANIFEST=/etc/astra/h3/weight-manifest.json \
     H3_WEIGHT_ROOT=/var/lib/astra/h3/weights \
@@ -55,8 +56,10 @@ COPY --from=thirdparty ComfyUI-VideoHelperSuite /opt/comfyui/custom_nodes/ComfyU
 COPY --from=thirdparty comfyui-minimax-h3-audio-T8 /opt/comfyui/custom_nodes/comfyui-minimax-h3-audio-T8
 
 COPY model-workers/h3/src/asset_bootstrap.py /opt/astra/h3/asset_bootstrap.py
+COPY model-workers/h3/src/model_app_launcher.py /opt/astra/h3/model_app_launcher.py
 COPY model-workers/h3/src/server.py /opt/astra/h3/server.py
 COPY model-workers/h3/src/build_smoke.py /opt/astra/h3/build_smoke.py
+COPY model-workers/h3/src/worker-entrypoint.sh /opt/astra/h3/worker-entrypoint.sh
 COPY model-workers/h3/src/bundle-entrypoint.sh /opt/astra/h3/bundle-entrypoint.sh
 COPY model-workers/h3/workflow_ref2va_api.json /opt/astra/h3/workflow_ref2va_api.json
 COPY model-workers/h3/weight-manifest.json /etc/astra/h3/weight-manifest.json
@@ -73,7 +76,7 @@ RUN /opt/venv/bin/pip install --no-cache-dir \
     && /opt/venv/bin/pip install --no-cache-dir -r /opt/comfyui/custom_nodes/ComfyUI-VideoHelperSuite/requirements.txt \
     && /opt/venv/bin/pip install --no-cache-dir -r /opt/comfyui/custom_nodes/ComfyUI-H3-FaceRefine/requirements.txt \
     && /opt/venv/bin/pip install --no-cache-dir -r /opt/comfyui/custom_nodes/comfyui-minimax-h3-audio-T8/requirements.txt sageattention==1.0.6 \
-    && chmod 0755 /opt/astra/h3/bundle-entrypoint.sh \
+    && chmod 0755 /opt/astra/h3/worker-entrypoint.sh /opt/astra/h3/bundle-entrypoint.sh /opt/astra/h3/model_app_launcher.py \
     && /opt/venv/bin/python /opt/astra/h3/build_smoke.py \
     && find /var/lib/astra/h3/weights -type f -delete \
     && chown -R astra:astra /opt/astra /opt/comfyui /opt/venv /var/lib/astra /work \
@@ -81,4 +84,4 @@ RUN /opt/venv/bin/pip install --no-cache-dir \
 
 USER astra
 WORKDIR /opt/astra
-ENTRYPOINT ["/opt/astra/h3/bundle-entrypoint.sh"]
+ENTRYPOINT ["/opt/astra/h3/worker-entrypoint.sh"]

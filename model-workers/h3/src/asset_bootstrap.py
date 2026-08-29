@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and optionally materialize a fixed H3 weight manifest before exec."""
+"""Validate and optionally materialize a fixed H3 weight manifest, then exit."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover - production image is Linux; keep import
 
 CHUNK_SIZE = 8 * 1024 * 1024
 MAX_REDIRECTS = 3
+PROGRESS_LOG_INTERVAL_BYTES = 256 * 1024 * 1024
 
 
 class NoRedirectHandler(HTTPRedirectHandler):
@@ -32,6 +33,21 @@ class NoRedirectHandler(HTTPRedirectHandler):
 
 class BootstrapError(RuntimeError):
     pass
+
+
+def log_event(event: str, *, error: bool = False, **fields: Any) -> None:
+    """Emit structured runtime logs without exposing source URLs or credentials."""
+    payload = {"component": "h3-runtime-bootstrap", "event": event, **fields}
+    print(
+        json.dumps(payload, ensure_ascii=True, separators=(",", ":")),
+        file=sys.stderr if error else sys.stdout,
+        flush=True,
+    )
+
+
+def source_host(url: str) -> str:
+    parsed = urlparse(url)
+    return parsed.hostname.lower() if parsed.hostname else "unknown"
 
 
 def required_env(name: str) -> str:
@@ -183,13 +199,21 @@ def digest_file(path: Path) -> tuple[str, int]:
 
 
 def verified(path: Path, artifact: dict[str, Any]) -> bool:
-    if not path.is_file():
+    if not path.is_file() or path.is_symlink():
         return False
     digest, size = digest_file(path)
     return size == artifact["size_bytes"] and digest == artifact["sha256"]
 
 
-def download(url: str, destination: Path, expected_size: int, hosts: set[str]) -> None:
+def download(
+    url: str,
+    destination: Path,
+    expected_size: int,
+    hosts: set[str],
+    artifact_name: str | None = None,
+    target: str | None = None,
+    attempt: int | None = None,
+) -> None:
     current_url = url
     opener = build_opener(NoRedirectHandler())
     for _ in range(MAX_REDIRECTS + 1):
@@ -202,17 +226,17 @@ def download(url: str, destination: Path, expected_size: int, hosts: set[str]) -
                 redirected = error.headers.get("Location")
                 error.close()
                 if not redirected:
-                    raise BootstrapError(f"weight_redirect_without_location:{url}") from error
+                    raise BootstrapError("weight_redirect_without_location") from error
                 current_url = redirected
                 continue
-            raise BootstrapError(f"weight_download_failed:{url}") from error
+            raise BootstrapError("weight_download_failed") from error
         except (URLError, TimeoutError) as error:
-            raise BootstrapError(f"weight_download_failed:{url}") from error
+            raise BootstrapError("weight_download_failed") from error
         if response.status in {301, 302, 303, 307, 308}:
             redirected = response.headers.get("Location")
             response.close()
             if not redirected:
-                raise BootstrapError(f"weight_redirect_without_location:{url}")
+                raise BootstrapError("weight_redirect_without_location")
             current_url = redirected
             continue
         if response.status != 200:
@@ -224,24 +248,38 @@ def download(url: str, destination: Path, expected_size: int, hosts: set[str]) -
                 declared_size = int(content_length)
             except ValueError as error:
                 response.close()
-                raise BootstrapError(f"invalid_weight_content_length:{url}") from error
+                raise BootstrapError("invalid_weight_content_length") from error
             if declared_size != expected_size:
                 response.close()
-                raise BootstrapError(f"weight_content_length_mismatch:{url}")
+                raise BootstrapError("weight_content_length_mismatch")
         written = 0
+        next_progress_log = PROGRESS_LOG_INTERVAL_BYTES
         try:
             with destination.open("wb") as stream:
                 while chunk := response.read(CHUNK_SIZE):
                     written += len(chunk)
                     if written > expected_size:
-                        raise BootstrapError(f"weight_download_exceeds_manifest_size:{url}")
+                        raise BootstrapError("weight_download_exceeds_manifest_size")
                     stream.write(chunk)
+                    if written >= next_progress_log or written == expected_size:
+                        if artifact_name is not None:
+                            log_event(
+                                "weight_download_progress",
+                                weight_name=artifact_name,
+                                target=target,
+                                source_host=source_host(current_url),
+                                bytes_downloaded=written,
+                                expected_size_bytes=expected_size,
+                                progress_percent=round((written / expected_size) * 100, 2),
+                                attempt=attempt,
+                            )
+                        next_progress_log += PROGRESS_LOG_INTERVAL_BYTES
         finally:
             response.close()
         if written != expected_size:
-            raise BootstrapError(f"weight_download_size_mismatch:{url}")
+            raise BootstrapError("weight_download_size_mismatch")
         return
-    raise BootstrapError(f"weight_redirect_limit_exceeded:{url}")
+    raise BootstrapError("weight_redirect_limit_exceeded")
 
 
 def materialize(
@@ -251,51 +289,130 @@ def materialize(
     hosts: set[str],
     maximum_retries: int,
     endpoint: str | None = None,
+    force_download: bool = False,
 ) -> None:
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with materialize_lock(root):
-        for artifact in artifacts:
+        for index, artifact in enumerate(artifacts, start=1):
             target = root / artifact["target"]
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if verified(target, artifact):
+            log_event(
+                "weight_check_started",
+                weight_name=artifact["name"],
+                target=artifact["target"],
+                expected_size_bytes=artifact["size_bytes"],
+                weight_index=index,
+                weight_count=len(artifacts),
+            )
+            target_verified = verified(target, artifact)
+            if target_verified and not force_download:
+                log_event(
+                    "weight_already_verified",
+                    weight_name=artifact["name"],
+                    target=artifact["target"],
+                    size_bytes=artifact["size_bytes"],
+                )
                 continue
+            if force_download and target_verified:
+                log_event(
+                    "weight_probe_forced_redownload",
+                    weight_name=artifact["name"],
+                    target=artifact["target"],
+                    size_bytes=artifact["size_bytes"],
+                )
             if target.exists():
+                if target_verified:
+                    log_event(
+                        "weight_probe_replacing_verified",
+                        weight_name=artifact["name"],
+                        target=artifact["target"],
+                    )
+                else:
+                    log_event(
+                        "weight_existing_invalid",
+                        weight_name=artifact["name"],
+                        target=artifact["target"],
+                    )
                 target.unlink()
             if not enabled:
+                log_event(
+                    "weight_download_disabled",
+                    error=True,
+                    weight_name=artifact["name"],
+                    target=artifact["target"],
+                )
                 raise BootstrapError(f"weight_missing_or_hash_mismatch:{artifact['name']}")
             partial = Path(f"{target}.partial.{os.getpid()}")
             try:
                 last_error: BootstrapError | None = None
                 for attempt in range(maximum_retries + 1):
+                    resolved_url = resolve_download_url(artifact["url"], endpoint)
+                    log_event(
+                        "weight_download_started",
+                        weight_name=artifact["name"],
+                        target=artifact["target"],
+                        source_host=source_host(resolved_url),
+                        expected_size_bytes=artifact["size_bytes"],
+                        attempt=attempt + 1,
+                        max_attempts=maximum_retries + 1,
+                    )
                     try:
-                        download(resolve_download_url(artifact["url"], endpoint), partial, artifact["size_bytes"], hosts)
+                        download(
+                            resolved_url,
+                            partial,
+                            artifact["size_bytes"],
+                            hosts,
+                            artifact["name"],
+                            artifact["target"],
+                            attempt + 1,
+                        )
                         digest, size = digest_file(partial)
+                        log_event(
+                            "weight_verification_started",
+                            weight_name=artifact["name"],
+                            target=artifact["target"],
+                            size_bytes=size,
+                        )
                         if digest != artifact["sha256"] or size != artifact["size_bytes"]:
-                            raise BootstrapError(f"weight_hash_mismatch:{artifact['name']}")
+                            raise BootstrapError("weight_hash_mismatch")
                         last_error = None
+                        log_event(
+                            "weight_verified",
+                            weight_name=artifact["name"],
+                            target=artifact["target"],
+                            size_bytes=size,
+                            sha256=digest,
+                            attempt=attempt + 1,
+                        )
                         break
                     except BootstrapError as error:
                         last_error = error
                         partial.unlink(missing_ok=True)
+                        log_event(
+                            "weight_download_attempt_failed",
+                            error=True,
+                            weight_name=artifact["name"],
+                            target=artifact["target"],
+                            source_host=source_host(resolved_url),
+                            attempt=attempt + 1,
+                            max_attempts=maximum_retries + 1,
+                            error_code=str(error),
+                            will_retry=attempt < maximum_retries,
+                        )
                         if attempt < maximum_retries:
                             time.sleep(min(30, 2**attempt))
                 if last_error is not None:
                     raise last_error
                 os.chmod(partial, 0o600)
                 os.replace(partial, target)
+                log_event(
+                    "weight_materialized",
+                    weight_name=artifact["name"],
+                    target=artifact["target"],
+                    size_bytes=artifact["size_bytes"],
+                )
             finally:
                 partial.unlink(missing_ok=True)
-
-
-def exec_model_app() -> None:
-    raw_command = required_env("H3_MODEL_APP_COMMAND_JSON")
-    try:
-        command = json.loads(raw_command)
-    except json.JSONDecodeError as error:
-        raise BootstrapError("invalid_model_app_command_json") from error
-    if not isinstance(command, list) or not command or not all(isinstance(item, str) and item for item in command):
-        raise BootstrapError("model_app_command_must_be_non_empty_string_array")
-    os.execvp(command[0], command)
 
 
 def main() -> int:
@@ -303,17 +420,32 @@ def main() -> int:
         manifest_path = Path(required_env("H3_WEIGHT_MANIFEST"))
         root = Path(required_env("H3_WEIGHT_ROOT"))
         enabled = parse_bool("H3_RUNTIME_WEIGHT_DOWNLOAD_ENABLED")
+        probe_only = parse_bool("H3_WEIGHT_DOWNLOAD_PROBE_ONLY")
+        if probe_only and not enabled:
+            raise BootstrapError("weight_download_probe_requires_download_enabled")
         hosts = allowed_hosts() if enabled else set()
         endpoint = mirror_endpoint(hosts) if enabled else None
         maximum_retries = bounded_int("H3_WEIGHT_DOWNLOAD_MAX_RETRIES", 2, 0, 5)
         artifacts = load_manifest(manifest_path)
-        materialize(root, artifacts, enabled, hosts, maximum_retries, endpoint)
-        exec_model_app()
+        log_event(
+            "weight_bootstrap_started",
+            probe_only=probe_only,
+            download_enabled=enabled,
+            artifact_count=len(artifacts),
+            weight_root=str(root),
+        )
+        materialize(root, artifacts, enabled, hosts, maximum_retries, endpoint, force_download=probe_only)
+        log_event(
+            "weight_bootstrap_ready",
+            status="ready",
+            probe_only=probe_only,
+            artifacts=len(artifacts),
+        )
     except BootstrapError as error:
-        print(json.dumps({"component": "h3-runtime-bootstrap", "status": "failed", "error": str(error)}), file=sys.stderr)
+        log_event("weight_bootstrap_failed", error=True, status="failed", error_code=str(error))
         return 78
-    except OSError as error:
-        print(json.dumps({"component": "h3-runtime-bootstrap", "status": "failed", "error": "model_app_exec_failed"}), file=sys.stderr)
+    except OSError:
+        log_event("weight_bootstrap_failed", error=True, status="failed", error_code="weight_bootstrap_io_failed")
         return 126
     return 0
 
