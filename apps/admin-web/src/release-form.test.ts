@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseEnvironmentText, rolloutStrategyFromForm } from "./release-form.ts";
+import { parseEnvironmentText, parsePortList, rolloutStrategyFromForm } from "./release-form.ts";
 
 describe("simplified release form", () => {
   test("parses one variable per line and preserves equals signs", () => {
@@ -14,6 +14,11 @@ describe("simplified release form", () => {
     expect(() => parseEnvironmentText("WORKER_RELEASE_ID=release_1")).toThrow("由 Astra 管理");
     expect(() => parseEnvironmentText("HF_TOKEN=value")).toThrow("平台凭证管理");
     expect(() => parseEnvironmentText("BROKEN_LINE")).toThrow("KEY=VALUE");
+  });
+
+  test("parses comma-separated public ports", () => {
+    expect(parsePortList("8188, 3000")).toEqual([8188, 3000]);
+    expect(() => parsePortList("8188,8188")).toThrow("不能重复");
   });
 
   test("builds the rollout strategy without JSON input", () => {
@@ -35,5 +40,8 @@ describe("simplified release form", () => {
     }
     form.set("pause_on_failure", "on");
     expect(rolloutStrategyFromForm(form)).toMatchObject({ max_surge: 1, pause_on_failure: true, currency: "CNY" });
+    expect(rolloutStrategyFromForm(form).skip_prewarm).toBe(false);
+    form.set("skip_prewarm", "on");
+    expect(rolloutStrategyFromForm(form).skip_prewarm).toBe(true);
   });
 });

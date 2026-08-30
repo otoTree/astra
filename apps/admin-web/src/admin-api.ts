@@ -33,7 +33,7 @@ export const api = async <T>(path: string): Promise<T> => {
 
 export const mutate = async <T>(
   path: string,
-  method: "POST" | "PATCH",
+  method: "POST" | "PATCH" | "DELETE",
   body: unknown,
   idempotencyKey: string,
   version?: number,

@@ -36,11 +36,11 @@ a {
   padding: 0 10px 22px;
   color: #fff;
 }
-nav {
+.sidebar nav {
   display: grid;
   gap: 3px;
 }
-nav button {
+.sidebar nav button {
   border: 0;
   background: transparent;
   color: #aeb6c2;
@@ -48,9 +48,10 @@ nav button {
   padding: 10px 12px;
   border-radius: 5px;
   cursor: pointer;
+  white-space: nowrap;
 }
-nav button:hover,
-nav button.active {
+.sidebar nav button:hover,
+.sidebar nav button.active {
   color: #fff;
   background: #2b333e;
 }
@@ -141,6 +142,47 @@ h3 {
   padding: 1px 7px;
   font-size: 11px;
 }
+.section-title-actions {
+  justify-content: space-between;
+  gap: 16px;
+}
+.section-tabs {
+  display: flex;
+  gap: 2px;
+  margin: -8px 0 28px;
+  border-bottom: 1px solid #cbd1d9;
+}
+.section-tabs button {
+  position: relative;
+  border: 0;
+  background: transparent;
+  color: #687383;
+  padding: 10px 14px;
+  cursor: pointer;
+}
+main.workspace .section-tabs button:hover {
+  color: #20252d;
+  background: #eef1f4;
+}
+main.workspace .section-tabs button.active {
+  color: #174f7e;
+  font-weight: 700;
+}
+.section-tabs button.active::after {
+  position: absolute;
+  right: 10px;
+  bottom: -1px;
+  left: 10px;
+  height: 2px;
+  background: #1e5b91;
+  content: "";
+}
+.title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
 .table-wrap {
   border: 1px solid #d6dbe2;
   background: #fff;
@@ -166,6 +208,12 @@ td {
 tbody tr:hover {
   background: #f4f8fc;
 }
+.table-subline {
+  display: block;
+  margin-top: 4px;
+  color: #7b8491;
+  font-weight: 400;
+}
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
@@ -185,6 +233,7 @@ tbody tr:hover {
   font-size: 11px;
 }
 .status-ready,
+.status-active,
 .status-healthy,
 .status-completed,
 .status-success,
@@ -215,9 +264,15 @@ tbody tr:hover {
 }
 .pager {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
   gap: 6px;
   margin-top: 10px;
+}
+.pager-status {
+  margin-right: 4px;
+  color: #687383;
+  font-size: 11px;
 }
 .pager button,
 .icon-button {
@@ -390,19 +445,7 @@ textarea {
 .access-band {
   max-width: 1180px;
 }
-.model-create-band {
-  max-width: 760px;
-}
-.model-create-form {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  padding: 18px;
-  border: 1px solid #d6dbe2;
-  background: #fff;
-}
-.provider-sync-band,
-.pool-create-band {
+.provider-sync-band {
   max-width: 960px;
 }
 .sync-actions {
@@ -417,27 +460,10 @@ textarea {
   color: #687383;
   font-size: 12px;
 }
-.pool-create-form {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  padding: 18px;
-  border: 1px solid #d6dbe2;
-  background: #fff;
-}
-.model-create-form .wide {
-  grid-column: 1 / -1;
-}
 .section-note {
   color: #687383;
   font-size: 12px;
   margin: 0 0 12px;
-}
-.access-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1.6fr) minmax(280px, 0.8fr);
-  gap: 20px;
-  align-items: start;
 }
 .check-label {
   display: flex;
@@ -449,38 +475,45 @@ textarea {
   width: 16px;
   height: 16px;
 }
-.access-form {
-  display: grid;
-  gap: 12px;
-  padding: 18px;
-  border: 1px solid #d6dbe2;
-  background: #fff;
-}
-.access-form h3 {
-  margin: 0;
-}
-.access-form fieldset {
+.api-key-form fieldset {
   border: 1px solid #d6dbe2;
   padding: 10px;
-  display: grid;
-  gap: 8px;
 }
-.access-form legend {
+.api-key-form legend {
   color: #5e6875;
   font-size: 11px;
   padding: 0 4px;
 }
-.access-form .check-label {
-  min-height: 24px;
-  flex-wrap: wrap;
+.api-scope-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
 }
-.access-form .check-label small {
+.api-scope {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 3px 7px;
+  align-items: center;
+  min-height: 42px;
+}
+.api-scope input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
+.api-scope small {
+  grid-column: 2;
   color: #7b8491;
-  margin-left: 23px;
-  width: 100%;
 }
-.key-result {
-  margin: 0 0 14px;
+.modal-key-result {
+  display: grid;
+  gap: 12px;
+  padding: 18px;
+}
+.modal-key-result p {
+  margin: 0;
+  color: #5e6875;
+  font-size: 12px;
 }
 .key-copy-row {
   display: flex;
@@ -536,6 +569,177 @@ textarea {
   opacity: 0.5;
   cursor: default;
 }
+.danger-solid {
+  background: #9d3039;
+  color: #fff;
+}
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: #171b218f;
+}
+.modal {
+  width: min(520px, 100%);
+  max-height: min(720px, calc(100vh - 48px));
+  overflow: auto;
+  border: 1px solid #cbd1d9;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 20px 60px #171b2138;
+}
+.modal-wide {
+  width: min(760px, 100%);
+}
+.modal-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 18px;
+  border-bottom: 1px solid #e2e6eb;
+  background: #fff;
+}
+.modal-head h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.modal-form {
+  display: grid;
+  gap: 14px;
+  padding: 18px;
+}
+.pool-modal-form fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 10px;
+  border: 1px solid #d6dbe2;
+}
+.pool-modal-form legend {
+  padding: 0 4px;
+  color: #5e6875;
+  font-size: 11px;
+}
+.pool-modal-form fieldset select {
+  min-height: 150px;
+}
+.pool-modal-form fieldset small {
+  display: block;
+  margin-top: 6px;
+  color: #7b8491;
+  font-size: 11px;
+}
+.pool-dialog-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px 0;
+}
+.pool-dialog-summary .mono {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.pool-actions {
+  justify-content: space-between;
+}
+.policy-setup > label {
+  max-width: 560px;
+}
+.policy-status-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.policy-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid #d6dbe2;
+  background: #fafbfc;
+}
+.policy-status strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+@media (max-width: 700px) {
+  .policy-status-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.pool-delete-entry {
+  display: flex;
+  justify-content: flex-end;
+  margin: 0 18px 18px;
+  padding-top: 14px;
+  border-top: 1px solid #e2e6eb;
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.lifecycle-actions {
+  justify-content: space-between;
+}
+.delete-confirmation {
+  display: grid;
+  gap: 12px;
+  margin: 0 18px 18px;
+  padding: 14px;
+  border: 1px solid #ddaeb2;
+  background: #fff5f5;
+}
+.delete-confirmation strong {
+  color: #8f2931;
+  font-size: 13px;
+}
+.delete-confirmation p {
+  margin: 0;
+  color: #695158;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.compact-facts + .modal-form {
+  padding-top: 14px;
+}
+.modal > .compact-facts {
+  margin: 0 18px;
+}
+.action-cell {
+  width: 52px;
+  padding-top: 5px;
+  padding-bottom: 5px;
+  text-align: right;
+}
+.compact-icon {
+  width: 30px;
+  height: 30px;
+  color: #4d5764;
+  font-size: 20px;
+  line-height: 1;
+}
+.compact-icon:hover {
+  border-color: #8f9aaa;
+  background: #f3f5f7;
+}
+.model-disabled td:not(.action-cell) {
+  color: #7b8491;
+  background: #fafbfc;
+}
+.model-disabled:hover td {
+  background: #f4f6f8;
+}
 .release-workbench {
   max-width: 960px;
 }
@@ -557,6 +761,10 @@ textarea {
 .release-steps li.current {
   color: #1e5b91;
   font-weight: 700;
+}
+.release-steps li.complete {
+  color: #2b6f45;
+  font-weight: 600;
 }
 .release-steps li.current::after {
   content: "";
@@ -617,8 +825,7 @@ textarea {
     grid-template-columns: 1fr;
   }
   .credential-layout,
-  .advanced-grid,
-  .access-layout {
+  .advanced-grid {
     grid-template-columns: 1fr;
   }
 }
@@ -699,16 +906,33 @@ textarea {
     border-bottom: 1px solid #d6dbe2;
   }
   .release-form,
-  .inline-form,
-  .model-create-form,
-  .pool-create-form {
+  .inline-form {
     grid-template-columns: 1fr;
   }
   .release-form .wide,
   .inline-form .wide {
     grid-column: 1;
   }
-  .model-create-form .wide {
-    grid-column: 1;
+  .modal-backdrop {
+    align-items: end;
+    padding: 12px;
+  }
+  .modal {
+    max-height: calc(100vh - 24px);
+  }
+  .modal-actions {
+    flex-wrap: wrap;
+  }
+  .section-tabs {
+    overflow-x: auto;
+  }
+  .section-tabs button {
+    flex: 0 0 auto;
+  }
+  .lifecycle-actions {
+    justify-content: flex-end;
+  }
+  .api-scope-grid {
+    grid-template-columns: 1fr;
   }
 }
