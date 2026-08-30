@@ -77,6 +77,19 @@ describe("service configuration", () => {
     ).toBe("c".repeat(32));
   });
 
+  test("real local Provider runs require a budget ceiling and automatic reclaim", () => {
+    const common = {
+      DATABASE_URL: "postgres://astra:astra@localhost:5432/astra",
+      PROVIDER_DRIVER: "reference",
+      PROVIDER_OPERATION_ENCRYPTION_KEY: "e".repeat(32),
+      WORKER_TOKEN_PEPPER: "w".repeat(32),
+      ROLLOUT_WORKER_CONTROL_URL: "http://worker-control.test",
+      ASTRA_LOCAL_ENABLE_REAL_PROVIDER: "true",
+    } as const;
+    expect(() => loadProviderControllerConfig(common)).toThrow();
+    expect(loadProviderControllerConfig({ ...common, ASTRA_REAL_RUN_MAX_COST_MINOR: "100", ASTRA_REAL_RUN_AUTO_RECLAIM: "true" }).ASTRA_REAL_RUN_MAX_REPLICAS).toBe(2);
+  });
+
   test("reference provider is the local default", () => {
     const config = loadProviderControllerConfig({
       DATABASE_URL: "postgres://astra:astra@localhost:5432/astra",

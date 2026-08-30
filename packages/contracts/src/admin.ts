@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { dispatchModeSchema, workflowProfileSchema } from "./direct-comfyui.ts";
 
 export const adminRoleSchema = z.enum(["viewer", "operator", "model_releaser", "security_auditor", "admin"]);
 
@@ -83,6 +84,13 @@ const resourceIdSchema = z
   .min(3)
   .max(128)
   .regex(/^[a-z0-9][a-z0-9_.-]*$/);
+// Provider GPU names are external hardware identifiers and may contain
+// uppercase letters (for example, `4090-48G` or `L40S`).
+const gpuSkuSchema = z
+  .string()
+  .min(3)
+  .max(128)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/);
 const providerRegionIdSchema = z
   .string()
   .min(3)
@@ -97,6 +105,7 @@ const environmentNameSchema = z
   .regex(/^[A-Z_][A-Z0-9_]*$/);
 const reservedEnvironmentName = /^(?:WORKER_|MODEL_APP_RELEASE$)/;
 const sensitiveEnvironmentName = /(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|API_KEY|CREDENTIAL)/;
+const portSchema = z.number().int().min(1).max(65535);
 
 export const releaseEnvironmentSchema = z
   .record(environmentNameSchema, z.string().max(8192))
@@ -123,6 +132,13 @@ export const modelCreateSchema = z
     alias: resourceIdSchema,
     modality: z.enum(["video", "image"]),
     description: z.string().max(2000).default(""),
+    source_image: z.string().min(3).max(2048),
+    dispatch_mode: dispatchModeSchema.default("worker_agent"),
+    workflow_profile: workflowProfileSchema.default("minimax-h3-ref2va"),
+    comfyui_port: z.number().int().min(1).max(65535).default(8188),
+    remote_ports: z.array(portSchema).min(1).max(16).optional(),
+    max_concurrency: z.number().int().positive().max(16).default(1),
+    environment: releaseEnvironmentSchema.default({}),
     reason: reasonSchema,
   })
   .strict();
@@ -132,6 +148,13 @@ export const modelUpdateSchema = z
     expected_version: z.number().int().positive(),
     status: z.enum(["active", "disabled"]),
     description: z.string().max(2000),
+    reason: reasonSchema,
+  })
+  .strict();
+
+export const modelDeleteSchema = z
+  .object({
+    expected_version: z.number().int().positive(),
     reason: reasonSchema,
   })
   .strict();
@@ -161,7 +184,8 @@ export const releaseManifestSchema = z
     output_contract: z.record(z.string(), z.unknown()),
     resource_requirements: z
       .object({
-        gpu_skus: z.array(resourceIdSchema).min(1).max(32),
+        gpu_skus: z.array(gpuSkuSchema).min(1).max(32),
+        gpu_count: z.number().int().positive().max(64).default(1),
         gpu_memory_bytes: z.number().int().positive(),
         concurrency: z.number().int().min(1).max(16).default(1),
       })
@@ -177,6 +201,7 @@ export const releaseManifestSchema = z
     components: z.array(z.object({ name: resourceIdSchema, commit: z.string().min(7).max(128) }).strict()).max(128),
     weights: z.array(weightReferenceSchema).max(256),
     runtime_environment: releaseEnvironmentSchema.optional(),
+    remote_ports: z.array(portSchema).min(1).max(16).optional(),
   })
   .strict();
 
@@ -187,6 +212,11 @@ export const releaseCreateSchema = z
     workflow_hash: sha256Schema.optional(),
     maturity: z.enum(["candidate", "stable", "deprecated"]).default("candidate"),
     manifest: releaseManifestSchema.optional(),
+    dispatch_mode: dispatchModeSchema.optional(),
+    workflow_profile: workflowProfileSchema.optional(),
+    comfyui_port: z.number().int().min(1).max(65535).optional(),
+    remote_ports: z.array(portSchema).min(1).max(16).optional(),
+    max_concurrency: z.number().int().positive().max(16).optional(),
     environment: releaseEnvironmentSchema.default({}),
     reason: reasonSchema,
   })
@@ -220,6 +250,11 @@ export const providerSyncRequestSchema = z
   })
   .strict();
 
+export const replicaReclaimSchema = z.object({ reason: reasonSchema }).strict();
+export const replicaBatchReclaimSchema = z
+  .object({ replica_ids: z.array(resourceIdSchema).min(1).max(100), reason: reasonSchema })
+  .strict();
+
 export const releaseApprovalSchema = z
   .object({
     expected_version: z.number().int().positive(),
@@ -230,18 +265,28 @@ export const releaseApprovalSchema = z
 
 export const poolCreateSchema = z
   .object({
-    release_id: resourceIdSchema,
+    // Deprecated compatibility field. Pools are resource partitions and do not bind a model.
+    release_id: resourceIdSchema.optional(),
     gpu_targets: z
       .array(
-        z.object({ provider: resourceIdSchema, region_id: providerRegionIdSchema, gpu_sku: resourceIdSchema }).strict(),
+        z
+          .object({
+            provider: resourceIdSchema,
+            region_id: providerRegionIdSchema,
+            gpu_sku: gpuSkuSchema,
+            gpu_count: z.number().int().positive().max(64).default(1),
+          })
+          .strict(),
       )
       .min(1)
       .max(64)
       .optional(),
     provider: resourceIdSchema.optional(),
     region_id: providerRegionIdSchema.optional(),
-    gpu_sku: resourceIdSchema.optional(),
+    gpu_sku: gpuSkuSchema.optional(),
+    gpu_count: z.number().int().positive().max(64).optional(),
     execution_mode: z.enum(["deployment", "batch"]),
+    dispatch_mode: dispatchModeSchema.default("worker_agent"),
     reason: reasonSchema,
   })
   .strict()
@@ -255,7 +300,34 @@ export const poolCreateSchema = z
 export const poolUpdateSchema = z
   .object({
     expected_version: z.number().int().positive(),
-    status: z.enum(["active", "disabled", "degraded"]),
+    gpu_targets: z
+      .array(
+        z
+          .object({
+            provider: resourceIdSchema,
+            region_id: providerRegionIdSchema,
+            gpu_sku: gpuSkuSchema,
+            gpu_count: z.number().int().positive().max(64).default(1),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(64)
+      .optional(),
+    execution_mode: z.enum(["deployment", "batch"]).optional(),
+    dispatch_mode: dispatchModeSchema.optional(),
+    status: z.enum(["active", "disabled", "degraded"]).optional(),
+    reason: reasonSchema,
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (value.status !== undefined || value.gpu_targets !== undefined || value.execution_mode !== undefined || value.dispatch_mode !== undefined) return;
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["status"], message: "pool_update_required" });
+  });
+
+export const poolDeleteSchema = z
+  .object({
+    expected_version: z.number().int().positive(),
     reason: reasonSchema,
   })
   .strict();
@@ -321,7 +393,7 @@ export const budgetPolicyConfigurationSchema = z
 
 export const regionPolicyConfigurationSchema = z
   .object({
-    allowed_regions: z.array(resourceIdSchema).min(1).max(64),
+    allowed_regions: z.array(providerRegionIdSchema).min(1).max(64),
     allowed_providers: z.array(resourceIdSchema).min(1).max(64).optional(),
     max_price_per_gpu_hour_minor: z.number().int().nonnegative(),
     completion_weight: z.number().int().min(0).max(1000),
@@ -395,13 +467,24 @@ export const aliasSwitchSchema = z
 
 export const rolloutCreateSchema = z
   .object({
-    release_id: z.string().min(1),
-    pool_id: z.string().min(1),
-    preview_id: z.string().min(1),
-    expected_pool_version: z.number().int().positive(),
+    release_id: z.string().min(1).optional(),
+    pool_id: z.string().min(1).optional(),
+    preview_id: z.string().min(1).optional(),
+    target_pool_ids: z.array(resourceIdSchema).min(1).max(64).optional(),
+    preview_ids: z.array(resourceIdSchema).min(1).max(64).optional(),
+    expected_pool_version: z.number().int().positive().optional(),
     reason: z.string().min(8).max(1000),
   })
-  .strict();
+  .strict()
+  .superRefine((value, context) => {
+    const pools = value.target_pool_ids ?? (value.pool_id ? [value.pool_id] : []);
+    const previews = value.preview_ids ?? (value.preview_id ? [value.preview_id] : []);
+    if (pools.length === 0) context.addIssue({ code: z.ZodIssueCode.custom, path: ["target_pool_ids"], message: "target_pool_ids_required" });
+    if (previews.length !== pools.length) context.addIssue({ code: z.ZodIssueCode.custom, path: ["preview_ids"], message: "preview_ids_must_match_pools" });
+    if (value.expected_pool_version === undefined && pools.length === 1) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["expected_pool_version"], message: "expected_pool_version_required" });
+    }
+  });
 
 export const rolloutStrategySchema = z
   .object({
@@ -411,6 +494,7 @@ export const rolloutStrategySchema = z
     readiness_timeout_seconds: z.number().int().min(60).max(7200).default(1800),
     readiness_stability_seconds: z.number().int().min(10).max(1800).default(60),
     progress_deadline_seconds: z.number().int().min(300).max(86400).default(7200),
+    skip_prewarm: z.boolean().default(false),
     pause_on_failure: z.boolean().default(true),
     maximum_failure_rate_basis_points: z.number().int().min(0).max(10000).default(500),
     maximum_duration_regression_basis_points: z.number().int().min(0).max(100000).default(2500),
@@ -439,12 +523,20 @@ export const rolloutStrategySchema = z
 export const rolloutPreviewSchema = z
   .object({
     release_id: resourceIdSchema,
-    pool_id: resourceIdSchema,
-    expected_pool_version: z.number().int().positive(),
+    pool_id: resourceIdSchema.optional(),
+    target_pool_ids: z.array(resourceIdSchema).min(1).max(64).optional(),
+    expected_pool_version: z.number().int().positive().optional(),
+    expected_pool_versions: z.record(resourceIdSchema, z.number().int().positive()).optional(),
     strategy: rolloutStrategySchema,
     reason: reasonSchema,
   })
-  .strict();
+  .strict()
+  .superRefine((value, context) => {
+    const pools = value.target_pool_ids ?? (value.pool_id ? [value.pool_id] : []);
+    if (pools.length === 0) context.addIssue({ code: z.ZodIssueCode.custom, path: ["target_pool_ids"], message: "target_pool_ids_required" });
+    if (pools.length > 1 && !value.expected_pool_versions) context.addIssue({ code: z.ZodIssueCode.custom, path: ["expected_pool_versions"], message: "expected_pool_versions_required" });
+    if (pools.length === 1 && value.expected_pool_version === undefined && !value.expected_pool_versions) context.addIssue({ code: z.ZodIssueCode.custom, path: ["expected_pool_version"], message: "expected_pool_version_required" });
+  });
 
 export const rolloutControlSchema = z
   .object({

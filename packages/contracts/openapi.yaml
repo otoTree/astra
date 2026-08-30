@@ -418,6 +418,11 @@ components:
         file_id: { type: string }
         type: { const: image }
         role: { const: reference_image }
+    AssetUrl:
+      type: string
+      format: uri
+      pattern: '^https:'
+      maxLength: 2048
     ImageMaskInput:
       type: object
       additionalProperties: false
@@ -493,6 +498,27 @@ components:
           anyOf:
             - { type: integer, minimum: 0 }
             - { type: 'null' }
+        started_at:
+          anyOf:
+            - { type: integer, minimum: 0 }
+            - { type: 'null' }
+        generation_duration_seconds:
+          anyOf:
+            - { type: number, minimum: 0 }
+            - { type: 'null' }
+        output_files:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [file_id, content_type, size_bytes, sha256]
+            properties:
+              file_id: { type: string }
+              url: { type: string, format: uri }
+              content_type: { type: string }
+              size_bytes: { type: integer, minimum: 0 }
+              sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+              media: { type: object, additionalProperties: true }
         expires_at:
           anyOf:
             - { type: integer, minimum: 0 }
@@ -552,22 +578,25 @@ components:
       oneOf:
         - type: object
           additionalProperties: false
-          required: [file_id, type, role]
+          required: [type, role]
           properties:
             file_id: { type: string }
+            url: { $ref: '#/components/schemas/AssetUrl' }
             type: { const: image }
             role: { type: string, enum: [reference_image, first_frame, last_frame] }
         - type: object
           additionalProperties: false
-          required: [file_id, type, role]
+          required: [type, role]
           properties:
             file_id: { type: string }
+            url: { $ref: '#/components/schemas/AssetUrl' }
             type: { const: video }
             role: { type: string, enum: [reference_video, source_video] }
         - type: object
           additionalProperties: false
-          required: [file_id, type, role]
+          required: [type, role]
           properties:
             file_id: { type: string }
+            url: { $ref: '#/components/schemas/AssetUrl' }
             type: { const: audio }
             role: { type: string, enum: [reference_audio, reference_video_audio, source_audio] }

@@ -132,6 +132,9 @@ export const providerControllerConfigSchema = environmentSchema
       .enum(["true", "false"])
       .default("false")
       .transform((value) => value === "true"),
+    ASTRA_REAL_RUN_MAX_COST_MINOR: z.coerce.number().int().positive().optional(),
+    ASTRA_REAL_RUN_AUTO_RECLAIM: z.enum(["true", "false"]).default("false").transform((value) => value === "true"),
+    ASTRA_REAL_RUN_MAX_REPLICAS: z.coerce.number().int().positive().max(2).default(2),
     /** Deprecated local bootstrap input. Production reads the encrypted DB credential. */
     GONGJI_TOKEN: z.string().min(1).optional(),
     GONGJI_PRIVATE_KEY_PEM: z.string().min(64).optional(),
@@ -182,6 +185,12 @@ export const providerControllerConfigSchema = environmentSchema
           message: "GONGJI_ENDPOINT must use HTTPS in production",
         });
       }
+    }
+    if (config.ASTRA_LOCAL_ENABLE_REAL_PROVIDER) {
+      if (config.ASTRA_REAL_RUN_MAX_COST_MINOR === undefined)
+        context.addIssue({ code: z.ZodIssueCode.custom, path: ["ASTRA_REAL_RUN_MAX_COST_MINOR"], message: "required for real provider runs" });
+      if (!config.ASTRA_REAL_RUN_AUTO_RECLAIM)
+        context.addIssue({ code: z.ZodIssueCode.custom, path: ["ASTRA_REAL_RUN_AUTO_RECLAIM"], message: "must be true for real provider runs" });
     }
     if (config.PROVIDER_SNAPSHOT_STALE_SECONDS <= config.PROVIDER_SYNC_INTERVAL_SECONDS) {
       context.addIssue({
@@ -288,17 +297,32 @@ const parse = <Schema extends z.ZodTypeAny>(schema: Schema, env: Environment): z
 
 export const resolveLocalProviderCredentialEnvironment = (env: Environment): Environment => {
   const astraEnvironment = env.ASTRA_ENV ?? "local";
-  if (
-    (astraEnvironment !== "local" && astraEnvironment !== "test") ||
-    env.PROVIDER_CREDENTIAL_ENCRYPTION_KEY ||
-    !env.ASTRA_LOCAL_PROVIDER_CREDENTIAL_ENCRYPTION_KEY
-  ) {
-    return env;
+  if (astraEnvironment !== "local" && astraEnvironment !== "test") return env;
+  const resolved = { ...env };
+  if (!resolved.PROVIDER_CREDENTIAL_ENCRYPTION_KEY && resolved.ASTRA_LOCAL_PROVIDER_CREDENTIAL_ENCRYPTION_KEY) {
+    resolved.PROVIDER_CREDENTIAL_ENCRYPTION_KEY = resolved.ASTRA_LOCAL_PROVIDER_CREDENTIAL_ENCRYPTION_KEY;
   }
-  return {
-    ...env,
-    PROVIDER_CREDENTIAL_ENCRYPTION_KEY: env.ASTRA_LOCAL_PROVIDER_CREDENTIAL_ENCRYPTION_KEY,
+  if (!resolved.PROVIDER_OPERATION_ENCRYPTION_KEY && resolved.ASTRA_LOCAL_PROVIDER_OPERATION_ENCRYPTION_KEY) {
+    resolved.PROVIDER_OPERATION_ENCRYPTION_KEY = resolved.ASTRA_LOCAL_PROVIDER_OPERATION_ENCRYPTION_KEY;
+  }
+  if (!resolved.WORKER_TOKEN_PEPPER && resolved.ASTRA_LOCAL_WORKER_TOKEN_PEPPER) {
+    resolved.WORKER_TOKEN_PEPPER = resolved.ASTRA_LOCAL_WORKER_TOKEN_PEPPER;
+  }
+  if (!resolved.ROLLOUT_WORKER_CONTROL_URL) {
+    const port = resolved.ASTRA_LOCAL_WORKER_CONTROL_API_PORT ?? "54102";
+    resolved.ROLLOUT_WORKER_CONTROL_URL = `http://127.0.0.1:${port}`;
+  }
+  const aliases: Readonly<Record<string, string>> = {
+    ADMIN_BOOTSTRAP_USERNAME: "ASTRA_LOCAL_ADMIN_BOOTSTRAP_USERNAME",
+    ADMIN_BOOTSTRAP_PASSWORD: "ASTRA_LOCAL_ADMIN_BOOTSTRAP_PASSWORD",
+    ADMIN_BOOTSTRAP_DISPLAY_NAME: "ASTRA_LOCAL_ADMIN_BOOTSTRAP_DISPLAY_NAME",
+    ADMIN_BOOTSTRAP_ORGANIZATION_ID: "ASTRA_LOCAL_ADMIN_BOOTSTRAP_ORGANIZATION_ID",
+    ADMIN_BOOTSTRAP_PROJECT_ID: "ASTRA_LOCAL_ADMIN_BOOTSTRAP_PROJECT_ID",
   };
+  for (const [target, source] of Object.entries(aliases)) {
+    if (!resolved[target] && resolved[source]) resolved[target] = resolved[source];
+  }
+  return resolved;
 };
 
 export const loadPublicApiConfig = (env: Environment = process.env) => parse(publicApiConfigSchema, env);

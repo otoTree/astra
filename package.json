@@ -18,6 +18,7 @@
     "dev:event-relay": "bun run apps/event-relay/src/main.ts",
     "dev:scheduler": "bun run apps/scheduler/src/main.ts",
     "dev:provider-controller": "bun run apps/provider-controller/src/main.ts",
+    "smoke:real-gongji": "bun run scripts/run-real-gongji-smoke.ts",
     "dev:control-plane-bundle": "bun run scripts/run-local-control-plane-bundle.ts",
     "format": "biome format --write .",
     "format:check": "biome format .",
@@ -42,7 +43,8 @@
     "compose:check": "docker compose --env-file .env.local -p astra-local -f deploy/compose/docker-compose.yml config --quiet",
     "build": "bun run scripts/build.ts",
     "check": "bun run format:check && bun run lint && bun run dependencies:check && bun run typecheck && bun run contracts:check && bun run db:migrate:check && bun run model-artifacts:check && bun run test:model-app:h3 && bun run test:unit && bun run build",
-    "compose:up": "docker compose --env-file .env.local -p astra-local -f deploy/compose/docker-compose.yml up -d",
+    "compose:infra-up": "docker compose --env-file .env.local -p astra-local -f deploy/compose/docker-compose.yml up -d postgres redis-node-1 redis-node-2 redis-node-3 redis-node-4 redis-node-5 redis-node-6 redis-cluster-init minio minio-init",
+    "compose:up": "bun run compose:infra-up",
     "compose:down": "docker compose --env-file .env.local -p astra-local -f deploy/compose/docker-compose.yml down"
   },
   "dependencies": {

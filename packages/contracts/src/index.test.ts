@@ -7,18 +7,44 @@ import {
   imageEditSchema,
   imageGenerationSchema,
   inputMediaTypeForContentType,
+  modelDeleteSchema,
+  modelUpdateSchema,
   outputManifestSchema,
   poolCreateSchema,
+  poolDeleteSchema,
+  poolUpdateSchema,
   providerCredentialRevokeSchema,
   providerCredentialUpdateSchema,
   providerSyncRequestSchema,
+  regionPolicyConfigurationSchema,
   releaseCreateSchema,
+  releaseManifestSchema,
   resolveVideoGenerationRequest,
+  rolloutStrategySchema,
+  rolloutPreviewSchema,
+  rolloutCreateSchema,
   videoEditSchema,
   videoGenerationSchema,
+  videoGenerationApiSchema,
 } from "./index.ts";
 
 describe("contracts", () => {
+  test("validates versioned model lifecycle mutations", () => {
+    expect(
+      modelUpdateSchema.parse({
+        expected_version: 2,
+        status: "disabled",
+        description: "Internal video model",
+        reason: "Take model out of service",
+      }),
+    ).toMatchObject({ expected_version: 2, status: "disabled" });
+    expect(modelDeleteSchema.parse({ expected_version: 3, reason: "Permanently remove unused model" })).toEqual({
+      expected_version: 3,
+      reason: "Permanently remove unused model",
+    });
+    expect(() => modelDeleteSchema.parse({ expected_version: 3, reason: "short", force: true })).toThrow();
+  });
+
   test("validates API Key management without accepting unknown scopes", () => {
     expect(
       apiKeyCreateSchema.parse({
@@ -84,6 +110,25 @@ describe("contracts", () => {
     expect(() => providerSyncRequestSchema.parse({ reason: "sync", provider: "gongji" })).toThrow();
   });
 
+  test("defaults rollout prewarm to enabled and accepts an explicit skip", () => {
+    const base = {
+      max_surge: 1,
+      max_unavailable: 0,
+      batch_size: 1,
+      readiness_timeout_seconds: 1800,
+      readiness_stability_seconds: 60,
+      progress_deadline_seconds: 7200,
+      pause_on_failure: true,
+      maximum_failure_rate_basis_points: 500,
+      maximum_duration_regression_basis_points: 2500,
+      maximum_extra_cost_minor: 700,
+      currency: "CNY",
+      rollback_retention_seconds: 604800,
+    };
+    expect(rolloutStrategySchema.parse(base).skip_prewarm).toBe(false);
+    expect(rolloutStrategySchema.parse({ ...base, skip_prewarm: true }).skip_prewarm).toBe(true);
+  });
+
   test("accepts a mixed GPU pool grouped by provider regions", () => {
     expect(
       poolCreateSchema.parse({
@@ -96,6 +141,93 @@ describe("contracts", () => {
         reason: "Create a mixed GPU deployment pool",
       }).gpu_targets,
     ).toHaveLength(2);
+    expect(
+      poolCreateSchema.parse({
+        release_id: "release_h3",
+        gpu_targets: [{ provider: "gongji", region_id: "gongji:zjsx-p1", gpu_sku: "4090-48G", gpu_count: 1 }],
+        execution_mode: "deployment",
+        reason: "Create a provider GPU pool",
+      }).gpu_targets?.[0]?.gpu_sku,
+    ).toBe("4090-48G");
+    expect(
+      poolUpdateSchema.parse({
+        expected_version: 2,
+        gpu_targets: [{ provider: "gongji", region_id: "gongji:beijing", gpu_sku: "h20" }],
+        execution_mode: "batch",
+        reason: "Move the disabled pool to batch capacity",
+      }),
+    ).toMatchObject({ expected_version: 2, execution_mode: "batch" });
+    expect(poolDeleteSchema.parse({ expected_version: 3, reason: "Delete the unused disabled pool" })).toEqual({
+      expected_version: 3,
+      reason: "Delete the unused disabled pool",
+    });
+    expect(() => poolUpdateSchema.parse({ expected_version: 2, reason: "No effective pool changes" })).toThrow();
+    expect(() => poolDeleteSchema.parse({ expected_version: 3, reason: "short", cascade: true })).toThrow();
+  });
+
+  test("keeps GPU pools independent from releases and supports multi-pool rollout", () => {
+    const pool = poolCreateSchema.parse({
+      gpu_targets: [{ provider: "gongji", region_id: "gongji:beijing", gpu_sku: "h20" }],
+      execution_mode: "deployment",
+      reason: "Create an unbound GPU resource pool",
+    });
+    expect(pool.release_id).toBeUndefined();
+    const preview = rolloutPreviewSchema.parse({
+      release_id: "release_video",
+      target_pool_ids: ["pool_image", "pool_video"],
+      expected_pool_versions: { pool_image: 2, pool_video: 4 },
+      strategy: {
+        max_surge: 1,
+        max_unavailable: 0,
+        batch_size: 1,
+        readiness_timeout_seconds: 1800,
+        readiness_stability_seconds: 60,
+        progress_deadline_seconds: 7200,
+        pause_on_failure: true,
+        maximum_failure_rate_basis_points: 500,
+        maximum_duration_regression_basis_points: 2500,
+        maximum_extra_cost_minor: 100,
+        currency: "CNY",
+        rollback_retention_seconds: 604800,
+      },
+      reason: "Replace images across isolated GPU pools",
+    });
+    expect(preview.target_pool_ids).toHaveLength(2);
+    expect(
+      rolloutCreateSchema.parse({
+        release_id: "release_video",
+        target_pool_ids: ["pool_image", "pool_video"],
+        preview_ids: ["preview_image", "preview_video"],
+        reason: "Start independent pool image rollouts",
+      }).target_pool_ids,
+    ).toHaveLength(2);
+  });
+
+  test("accepts provider GPU SKU casing in release manifests", () => {
+    expect(
+      releaseManifestSchema.parse({
+        worker_contract_version: "v1",
+        modalities: ["video"],
+        operations: ["generation"],
+        capabilities: {},
+        parameter_schema: {},
+        output_contract: {},
+        resource_requirements: { gpu_skus: ["4090-48G", "L40S"], gpu_memory_bytes: 1 },
+        components: [],
+        weights: [],
+      }).resource_requirements.gpu_skus,
+    ).toEqual(["4090-48G", "L40S"]);
+    expect(
+      regionPolicyConfigurationSchema.parse({
+        allowed_regions: ["gongji:zjsx-p1"],
+        max_price_per_gpu_hour_minor: 10000,
+        completion_weight: 5,
+        cost_weight: 5,
+        failure_weight: 5,
+        cold_start_weight: 5,
+        transfer_weight: 5,
+      }).allowed_regions,
+    ).toEqual(["gongji:zjsx-p1"]);
   });
 
   test("accepts a valid video generation request", () => {
@@ -192,6 +324,20 @@ describe("contracts", () => {
         ],
       }),
     ).toThrow();
+  });
+
+  test("accepts HTTPS URL sources while requiring exactly one source", () => {
+    const request = videoGenerationApiSchema.parse({
+      model: "h3", prompt: "x", aspect_ratio: "16:9", resolution: "0.7mp", duration: 5,
+      input_files: [
+        { url: "https://cdn.example.com/a.png", type: "image", role: "reference_image" },
+        { url: "https://cdn.example.com/b.mp4", type: "video", role: "reference_video" },
+        { url: "https://cdn.example.com/c.wav", type: "audio", role: "reference_audio" },
+      ], audio: { mode: "reference" },
+    });
+    expect(request.input_files).toHaveLength(3);
+    expect(() => videoGenerationApiSchema.parse({ model: "h3", prompt: "x", aspect_ratio: "16:9", resolution: "0.7mp", duration: 5, input_files: [{ file_id: "f", url: "https://cdn.example.com/a.png", type: "image", role: "reference_image" }] })).toThrow();
+    expect(() => videoGenerationApiSchema.parse({ model: "h3", prompt: "x", aspect_ratio: "16:9", resolution: "0.7mp", duration: 5, input_files: [{ url: "http://cdn.example.com/a.png", type: "image", role: "reference_image" }] })).toThrow();
   });
 
   test("resolves system seed and release fps", () => {

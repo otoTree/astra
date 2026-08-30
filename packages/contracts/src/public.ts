@@ -187,6 +187,34 @@ export const videoInputFilesSchema = z
     }
   });
 
+const urlSource = z.string().url().max(2048).refine((value) => new URL(value).protocol === "https:", {
+  message: "asset url must use https",
+});
+const apiReferenceImageSchema = z
+  .object({ file_id: z.string().min(1).optional(), url: urlSource.optional(), type: z.literal("image"), role: z.enum(["reference_image", "first_frame", "last_frame"]) })
+  .strict()
+  .superRefine((value, context) => {
+    if ((value.file_id ? 1 : 0) + (value.url ? 1 : 0) !== 1) context.addIssue({ code: z.ZodIssueCode.custom, message: "exactly one of file_id or url is required" });
+  });
+const apiReferenceVideoSchema = z
+  .object({ file_id: z.string().min(1).optional(), url: urlSource.optional(), type: z.literal("video"), role: z.enum(["reference_video", "source_video"]) })
+  .strict()
+  .superRefine((value, context) => {
+    if ((value.file_id ? 1 : 0) + (value.url ? 1 : 0) !== 1) context.addIssue({ code: z.ZodIssueCode.custom, message: "exactly one of file_id or url is required" });
+  });
+const apiReferenceAudioSchema = z
+  .object({ file_id: z.string().min(1).optional(), url: urlSource.optional(), type: z.literal("audio"), role: z.enum(["reference_audio", "reference_video_audio", "source_audio"]) })
+  .strict()
+  .superRefine((value, context) => {
+    if ((value.file_id ? 1 : 0) + (value.url ? 1 : 0) !== 1) context.addIssue({ code: z.ZodIssueCode.custom, message: "exactly one of file_id or url is required" });
+  });
+export const videoInputFileApiSchema = z.union([
+  apiReferenceImageSchema,
+  apiReferenceVideoSchema,
+  apiReferenceAudioSchema,
+]);
+export type VideoInputFileApi = z.infer<typeof videoInputFileApiSchema>;
+
 const metadataSchema = z.record(z.string().min(1).max(64), z.string().max(512)).superRefine((metadata, context) => {
   if (Object.keys(metadata).length > 16)
     context.addIssue({ code: z.ZodIssueCode.too_big, maximum: 16, inclusive: true, type: "array" });
@@ -248,6 +276,32 @@ export const videoGenerationSchema = baseGenerationSchema
     }
   });
 export type VideoGenerationRequest = z.infer<typeof videoGenerationSchema>;
+
+/** Public create contract. URL inputs are resolved to File IDs by the API boundary. */
+export const videoGenerationApiSchema = z
+  .object({
+    model: z.string().min(1),
+    prompt: z.string().min(1).max(20_000),
+    input_files: videoInputFileApiSchema.array().max(15).default([]),
+    priority: z.enum(["online", "batch"]).default("online"),
+    metadata: metadataSchema.optional(),
+    model_options: z.record(z.string(), z.unknown()).default({}),
+    aspect_ratio: aspectRatioSchema,
+    resolution: resolutionSchema,
+    duration: z.number().int().min(4).max(15),
+    audio: z.object({ mode: z.enum(["native", "none", "reference", "lock_source", "remix_source"]), source_mix: z.number().min(0).max(1).optional() }).strict().default({ mode: "native" }),
+  })
+  .strict()
+  .superRefine((request, context) => {
+    const roles = new Set(request.input_files.map((file) => file.role));
+    if (request.audio?.mode === "reference" && !roles.has("reference_audio") && !roles.has("reference_video_audio")) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["audio", "mode"], message: "reference audio mode requires reference audio input" });
+    }
+    if ((request.audio?.mode === "lock_source" || request.audio?.mode === "remix_source") && !roles.has("source_audio")) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["audio", "mode"], message: "source audio mode requires source_audio input" });
+    }
+  });
+export type VideoGenerationApiRequest = z.infer<typeof videoGenerationApiSchema>;
 
 export type VideoRuntimeProfile = Readonly<{
   fps: number;
@@ -411,6 +465,9 @@ export const taskSchema = z
     created_at: z.number().int().nonnegative(),
     updated_at: z.number().int().nonnegative(),
     completed_at: z.number().int().nonnegative().nullable(),
+    started_at: z.number().int().nonnegative().nullable().optional(),
+    generation_duration_seconds: z.number().nonnegative().nullable().optional(),
+    output_files: z.array(z.object({ file_id: z.string(), url: z.string().url().optional(), content_type: z.string(), size_bytes: z.number().int().nonnegative(), sha256: z.string() }).strict()).optional(),
     expires_at: z.number().int().nonnegative().nullable(),
   })
   .strict();
