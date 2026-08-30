@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { assertOverrideKeys, buildFl2vaTurbo4Workflow, buildRef2vaWorkflow } from "./workflow.ts";
+import { assertOverrideKeys, buildFl2vaTurbo4Workflow, buildRef2vaWorkflow, h3FrameLengthForDuration } from "./workflow.ts";
 
 describe("H3 FL2VA turbo workflow", () => {
   test("keeps the fixed 4-step graph and applies only supported values", () => {
@@ -11,6 +11,10 @@ describe("H3 FL2VA turbo workflow", () => {
   test("rejects illegal H3 frame lengths and arbitrary overrides", () => {
     expect(() => buildFl2vaTurbo4Workflow({ prompt: "x", width: 768, height: 768, length: 120, seed: 1, filenamePrefix: "x" })).toThrow("invalid_h3_length");
     expect(() => assertOverrideKeys({ steps: 8 })).toThrow("workflow_override_forbidden:steps");
+  });
+  test("maps requested seconds to legal H3 frame lengths", () => {
+    expect(h3FrameLengthForDuration(5)).toBe(124);
+    expect(h3FrameLengthForDuration(15)).toBe(362);
   });
   test("builds fixed Ref2VA loader links for multiple references", async () => {
     const graph = await buildRef2vaWorkflow({ prompt: "x", width: 768, height: 432, length: 124, seed: 1, filenamePrefix: "x", audioMode: "reference", inputs: [

@@ -16,6 +16,15 @@ export type Ref2vaInput = Fl2vaInput & Readonly<{
 const allowedKeys = new Set(["prompt", "width", "height", "length", "seed", "filenamePrefix"]);
 const validLength = (length: number): boolean => length >= 5 && (length - 5) % 17 === 0;
 
+/** Convert requested seconds to the nearest legal H3 frame length at the fixed output FPS. */
+export const h3FrameLengthForDuration = (durationSeconds: number, fps = 24): number => {
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0 || !Number.isFinite(fps) || fps <= 0) {
+    throw new Error("invalid_duration");
+  }
+  const requestedFrames = Math.max(5, Math.round(durationSeconds * fps));
+  return Math.max(5, Math.ceil((requestedFrames - 5) / 17) * 17 + 5);
+};
+
 export const buildFl2vaTurbo4Workflow = (input: Fl2vaInput): Record<string, Record<string, unknown>> => {
   if (!input.prompt.trim() || input.prompt.length > 8000) throw new Error("invalid_prompt");
   if (!Number.isInteger(input.width) || !Number.isInteger(input.height) || input.width < 256 || input.height < 256)

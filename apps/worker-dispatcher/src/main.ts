@@ -1,8 +1,10 @@
-import { GetObjectCommand, PutObjectCommand, S3Client } from "../../api/node_modules/@aws-sdk/client-s3";
-import { loadPublicApiConfig } from "@astra/config";
-import { createDatabase, DirectDispatchRepository, RequestCipher } from "@astra/database";
-import { DirectComfyuiDispatcher } from "./index.ts";
 import { createHash } from "node:crypto";
+import { loadPublicApiConfig } from "@astra/config";
+import { mediaValidationResponseSchema } from "@astra/contracts";
+import { createDatabase, DirectDispatchRepository, RequestCipher } from "@astra/database";
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from "../../api/node_modules/@aws-sdk/client-s3";
+import { DirectComfyuiDispatcher } from "./index.ts";
+import { h3FrameLengthForDuration } from "./workflow.ts";
 
 type Snapshot = Readonly<{
   request: Record<string, any>;
@@ -36,6 +38,38 @@ const bytesFromBody = async (body: unknown): Promise<Uint8Array> => {
     throw new Error("s3_body_unavailable");
   }
   return new Uint8Array(await (body as { transformToByteArray: () => Promise<Uint8Array> }).transformToByteArray());
+};
+
+const validateStoredOutput = async (input: Readonly<{ fileId: string; objectKey: string; sizeBytes: number; sha256: string }>) => {
+  let response: Response;
+  try {
+    response = await fetch(new URL("/internal/v1/media/validate", config.MEDIA_VALIDATOR_URL), {
+      method: "POST",
+      headers: { authorization: `Bearer ${config.MEDIA_VALIDATOR_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        file_id: input.fileId,
+        object_key: input.objectKey,
+        content_type: "video/mp4",
+        size_bytes: input.sizeBytes,
+        sha256: input.sha256,
+      }),
+      signal: AbortSignal.timeout(config.MEDIA_VALIDATOR_CLIENT_TIMEOUT_SECONDS * 1000),
+    });
+  } catch {
+    throw new Error("media_validator_unavailable");
+  }
+  const body = await response.json().catch(() => undefined);
+  if (!response.ok) {
+    const code = body && typeof body === "object" && !Array.isArray(body)
+      ? (body as { error?: { code?: unknown } }).error?.code
+      : undefined;
+    throw new Error(typeof code === "string" ? code : response.status >= 500 ? "media_validator_unavailable" : "media_validation_failed");
+  }
+  const parsed = mediaValidationResponseSchema.safeParse(body);
+  if (!parsed.success || parsed.data.file_id !== input.fileId || parsed.data.media.media_type !== "video") {
+    throw new Error("media_validator_unavailable");
+  }
+  return parsed.data.media;
 };
 
 const claimable = async (): Promise<Array<Record<string, unknown>>> => {
@@ -83,7 +117,7 @@ const dispatchOne = async (row: Record<string, unknown>): Promise<void> => {
     const height = Number(execution.height);
     const fps = Number(execution.fps ?? 24);
     const duration = Number(video.duration ?? 5);
-    const length = Number(execution.length ?? 124);
+    const length = Number(execution.length ?? h3FrameLengthForDuration(duration, fps));
     const prefix = `astra-real/${String(row.task_id)}`;
     logger("dispatch_start", { attempt_id: attemptId, task_id: row.task_id, replica_id: row.replica_id, references: references.length });
     await dispatcher.execute(
@@ -111,14 +145,25 @@ const dispatchOne = async (row: Record<string, unknown>): Promise<void> => {
           const sha256 = createHash("sha256").update(bytes).digest("hex");
           const key = `outputs/${String(row.project_id)}/${String(row.task_id)}/${attemptId}/${index}-${output.filename}`;
           await s3.send(new PutObjectCommand({ Bucket: config.S3_BUCKET, Key: key, Body: bytes, ContentType: "video/mp4", Metadata: { sha256 } }));
-          return {
-            filename: output.filename,
-            contentType: "video/mp4",
-            sizeBytes: bytes.byteLength,
-            sha256,
-            objectKey: key,
-            media: { media_type: "video", container: "mp4", width, height, duration_seconds: duration, fps, audio_channels: 2 },
-          };
+          try {
+            const media = await validateStoredOutput({
+              fileId: `output_${attemptId}_${index}`,
+              objectKey: key,
+              sizeBytes: bytes.byteLength,
+              sha256,
+            });
+            return {
+              filename: output.filename,
+              contentType: "video/mp4",
+              sizeBytes: bytes.byteLength,
+              sha256,
+              objectKey: key,
+              media,
+            };
+          } catch (error) {
+            await s3.send(new DeleteObjectCommand({ Bucket: config.S3_BUCKET, Key: key })).catch(() => undefined);
+            throw error;
+          }
         },
       },
     );
