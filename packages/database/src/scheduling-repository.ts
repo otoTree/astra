@@ -28,6 +28,7 @@ export type SchedulingReplicaSnapshot = Readonly<{
   workerId: string;
   regionId: string;
   gpuSku: string;
+  gpuCount?: number;
   maximumConcurrency: number;
   occupiedSlots: readonly number[];
   policyVersion: string;
@@ -108,6 +109,7 @@ export class SchedulingRepository {
         AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.task_id=t.id
           AND a.status IN ('reserved', 'leased', 'running', 'unknown'))
         AND EXISTS (SELECT 1 FROM replicas candidate JOIN model_pools p ON p.id=candidate.pool_id
+          JOIN pool_deployments pd ON pd.pool_id=p.id AND pd.release_id=t.model_release_id AND pd.accept_new_tasks=true
           WHERE candidate.release_id=t.model_release_id AND p.status='active'
             AND candidate.desired_state='ready' AND candidate.observed_state IN ('ready','busy'))
       ORDER BY t.created_at, t.id
@@ -115,8 +117,8 @@ export class SchedulingRepository {
     const releaseIds = [...new Set(tasks.map((row) => String(row.model_release_id)))];
     if (releaseIds.length === 0) return { observedAt: observedAt.toISOString(), tasks: [], replicas: [] };
 
-    const replicas = await this.sql`SELECT r.id, r.version, r.pool_id, r.release_id, w.id AS worker_id,
-        r.region_id, r.gpu_sku,
+    const replicas = await this.sql`SELECT r.id, r.version, r.pool_id, r.release_id, COALESCE(w.id, 'direct_' || r.id) AS worker_id,
+        r.region_id, r.gpu_sku, r.gpu_count,
         LEAST(64, CASE
           WHEN (w.capabilities->>'max_concurrency') ~ '^[1-9][0-9]*$'
             THEN (w.capabilities->>'max_concurrency')::int
@@ -132,16 +134,22 @@ export class SchedulingRepository {
       FROM replicas r
       JOIN model_pools p ON p.id=r.pool_id
       JOIN model_releases mr ON mr.id=r.release_id
-      JOIN workers w ON w.replica_id=r.id AND w.release_id=r.release_id
+      LEFT JOIN workers w ON w.replica_id=r.id AND w.release_id=r.release_id
       LEFT JOIN attempts a ON a.replica_id=r.id AND a.status IN ('reserved', 'leased', 'running', 'unknown')
       WHERE r.release_id=ANY(${this.sql.array(releaseIds)}::text[])
-        AND ((p.gpu_targets='[]'::jsonb AND p.region_id=r.region_id AND p.gpu_sku=r.gpu_sku)
+        AND ((p.gpu_targets='[]'::jsonb AND p.region_id=r.region_id AND p.gpu_sku=r.gpu_sku
+              AND p.gpu_count=r.gpu_count)
           OR EXISTS (SELECT 1 FROM jsonb_array_elements(p.gpu_targets) target
-            WHERE target->>'region_id'=r.region_id AND target->>'gpu_sku'=r.gpu_sku))
+            WHERE target->>'provider'=r.provider AND target->>'region_id'=r.region_id
+              AND target->>'gpu_sku'=r.gpu_sku
+              AND COALESCE((target->>'gpu_count')::int, 1)=r.gpu_count))
         AND p.status='active' AND r.desired_state='ready' AND r.observed_state IN ('ready', 'busy')
-        AND r.rollout_reserved=false AND w.status IN ('ready', 'busy')
-        AND w.last_heartbeat_at IS NOT NULL AND w.last_heartbeat_at>=${freshAfter.toISOString()}
-      GROUP BY r.id, r.version, r.pool_id, r.release_id, w.id, r.region_id, r.gpu_sku,
+        AND r.rollout_reserved=false
+        AND ((p.dispatch_mode='direct_comfyui' AND EXISTS (SELECT 1 FROM worker_endpoints e
+              WHERE e.replica_id=r.id AND e.status='active'))
+            OR (p.dispatch_mode<>'direct_comfyui' AND w.status IN ('ready', 'busy')
+              AND w.last_heartbeat_at IS NOT NULL AND w.last_heartbeat_at>=${freshAfter.toISOString()}))
+      GROUP BY r.id, r.version, r.pool_id, r.release_id, w.id, r.region_id, r.gpu_sku, r.gpu_count,
         w.capabilities, mr.manifest, p.id
       ORDER BY r.release_id, r.region_id, r.pool_id, r.id`;
 
@@ -149,10 +157,11 @@ export class SchedulingRepository {
       this.sql`SELECT release_id, gpu_sku, dimensions_hash, sample_count, p75_seconds, p95_seconds, ewma_seconds
         FROM service_time_profiles WHERE release_id=ANY(${this.sql.array(releaseIds)}::text[])
         ORDER BY release_id, gpu_sku, dimensions_hash`,
-      this.sql`SELECT p.release_id, pv.id, pv.configuration FROM model_pools p
+      this.sql`SELECT pd.release_id, pv.id, pv.configuration FROM model_pools p
+        JOIN pool_deployments pd ON pd.pool_id=p.id
         JOIN policy_versions pv ON pv.pool_id=p.id AND pv.policy_type='capacity' AND pv.status='published'
-        WHERE p.status='active' AND p.release_id=ANY(${this.sql.array(releaseIds)}::text[])
-        ORDER BY p.release_id, p.id, pv.version DESC`,
+        WHERE p.status='active' AND pd.release_id=ANY(${this.sql.array(releaseIds)}::text[])
+        ORDER BY pd.release_id, p.id, pv.version DESC`,
       this.sql`SELECT release_id, project_id, lane, virtual_gpu_milliseconds
         FROM project_scheduling_accounts WHERE release_id=ANY(${this.sql.array(releaseIds)}::text[])`,
       this.sql`SELECT release_id, lane, window_started_at, assigned_gpu_seconds
@@ -234,6 +243,7 @@ export class SchedulingRepository {
         workerId: String(row.worker_id),
         regionId: String(row.region_id),
         gpuSku: String(row.gpu_sku),
+        gpuCount: Number(row.gpu_count),
         maximumConcurrency: Number(row.maximum_concurrency),
         occupiedSlots: numberArray(row.occupied_slots),
         policyVersion: String(row.policy_version),
@@ -278,13 +288,35 @@ export class SchedulingRepository {
         );
         if (active[0]) return undefined;
 
+        // Direct ComfyUI replicas have no outbound Agent, but the scheduling
+        // decision schema still carries a worker identity for audit/FK binding.
+        // Materialize a synthetic control-plane worker once per replica.
+        const directPool = await transaction`SELECT p.dispatch_mode, r.release_id, r.provider, r.region_id,
+            r.provider_resource_id, r.pool_id, r.gpu_sku, r.gpu_count
+          FROM replicas r JOIN model_pools p ON p.id=r.pool_id WHERE r.id=${input.replica.replicaId}`;
+        if (directPool[0]?.dispatch_mode === "direct_comfyui") {
+          await transaction`INSERT INTO workers (
+              id, replica_id, release_id, contract_version, status, capabilities, provider, region_id,
+              provider_instance_id, pool_id, instance_fingerprint, hardware, desired_state,
+              last_sequence, last_heartbeat_at, created_at, updated_at
+            ) VALUES (
+              ${`direct_${input.replica.replicaId}`}, ${input.replica.replicaId}, ${String(directPool[0].release_id)},
+              'direct-comfyui', 'ready', ${JSON.stringify({ max_concurrency: 1 })}, ${String(directPool[0].provider)},
+              ${String(directPool[0].region_id)}, ${String(directPool[0].provider_resource_id)}, ${String(directPool[0].pool_id)},
+              ${`direct_${input.replica.replicaId}`}, ${JSON.stringify({ gpu_sku: String(directPool[0].gpu_sku), gpu_count: Number(directPool[0].gpu_count) })},
+              'run', 0, ${timestamp.toISOString()}, ${timestamp.toISOString()}, ${timestamp.toISOString()}
+            ) ON CONFLICT (replica_id) DO UPDATE SET status='ready', desired_state='run',
+              last_heartbeat_at=EXCLUDED.last_heartbeat_at, updated_at=EXCLUDED.updated_at`;
+        }
+
         const resourceRows = await transaction`SELECT r.id, r.version, r.pool_id, r.release_id,
             r.desired_state, r.observed_state, r.rollout_reserved, p.status AS pool_status,
-            p.region_id, p.gpu_sku, w.id AS worker_id, w.status AS worker_status,
+            p.dispatch_mode, p.region_id, p.gpu_sku,
+            COALESCE(w.id, 'direct_' || r.id) AS worker_id, w.status AS worker_status,
             w.last_heartbeat_at, w.capabilities, mr.manifest
           FROM replicas r JOIN model_pools p ON p.id=r.pool_id
-          JOIN workers w ON w.replica_id=r.id JOIN model_releases mr ON mr.id=r.release_id
-          WHERE r.id=${input.replica.replicaId} FOR UPDATE OF r, w`;
+          LEFT JOIN workers w ON w.replica_id=r.id JOIN model_releases mr ON mr.id=r.release_id
+          WHERE r.id=${input.replica.replicaId} FOR UPDATE OF r`;
         const resource = resourceRows[0];
         if (
           !resource ||
@@ -296,9 +328,11 @@ export class SchedulingRepository {
           resource.desired_state !== "ready" ||
           !["ready", "busy"].includes(String(resource.observed_state)) ||
           resource.rollout_reserved === true ||
-          !["ready", "busy"].includes(String(resource.worker_status)) ||
-          !resource.last_heartbeat_at ||
-          new Date(resource.last_heartbeat_at as Date | string) < freshAfter
+          (resource.dispatch_mode === "direct_comfyui"
+            ? false
+            : !["ready", "busy"].includes(String(resource.worker_status)) ||
+              !resource.last_heartbeat_at ||
+              new Date(resource.last_heartbeat_at as Date | string) < freshAfter)
         ) {
           return undefined;
         }

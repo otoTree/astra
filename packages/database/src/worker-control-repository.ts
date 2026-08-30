@@ -101,6 +101,37 @@ export const canonicalHash = (value: unknown): string =>
   createHash("sha256")
     .update(JSON.stringify(canonicalize(value)))
     .digest("hex");
+
+const runtimeReleaseManifest = (
+  capabilities: WorkerRegistration["capabilities"],
+  baseManifest: Record<string, unknown>,
+): Record<string, unknown> => ({
+  ...baseManifest,
+  worker_contract_version: "v1",
+  modalities: capabilities.modalities,
+  operations: capabilities.operations,
+  max_concurrency: capabilities.max_concurrency,
+  capabilities: {
+    ...capabilities.capabilities,
+    image: {
+      sizes: capabilities.capabilities.resolutions,
+      qualities: ["standard", "hd"],
+      formats: capabilities.artifacts.output_artifacts.flatMap((artifact) => artifact.content_types),
+      max_outputs: capabilities.artifacts.max_outputs,
+      input_roles: capabilities.capabilities.input_roles,
+    },
+  },
+  parameter_schema: {},
+  output_contract: {
+    media_types: capabilities.artifacts.output_artifacts.flatMap((artifact) => artifact.content_types),
+    max_outputs: capabilities.artifacts.max_outputs,
+    preserve_original_bytes: true,
+  },
+  resource_requirements: { gpu_skus: [], gpu_memory_bytes: null, concurrency: capabilities.max_concurrency },
+  components: [],
+  weights: [],
+  capability_source: "runtime_probe",
+});
 const unix = (value: Date | string): number => Math.floor(new Date(value).getTime() / 1000);
 const extensionFor = (contentType: string): string =>
   ({
@@ -138,7 +169,7 @@ export class WorkerControlRepository {
     const capabilityHash = canonicalHash(input.capabilities);
     return this.sql.begin(async (transaction) => {
       const bootstrapRows = await transaction`SELECT b.id, b.replica_id, b.release_id, b.expires_at, b.used_at,
-          r.pool_id, r.provider, r.provider_resource_id, r.region_id, r.gpu_sku, r.desired_state,
+          r.pool_id, r.provider, r.provider_resource_id, r.region_id, r.gpu_sku, r.gpu_count, r.desired_state,
           r.observed_state, r.rollout_reserved, r.rollout_id, r.rollout_step_id, r.image_digest, mr.manifest
         FROM worker_bootstrap_tokens b JOIN replicas r ON r.id=b.replica_id
         JOIN model_releases mr ON mr.id=b.release_id
@@ -156,6 +187,7 @@ export class WorkerControlRepository {
           !(bootstrap.rollout_reserved === true && String(bootstrap.replica_id) === input.provider_instance_id)) ||
         String(bootstrap.region_id) !== input.region ||
         String(bootstrap.gpu_sku) !== input.hardware.gpu_sku ||
+        Number(bootstrap.gpu_count) !== input.hardware.gpu_count ||
         !["provisioning", "ready"].includes(String(bootstrap.desired_state)) ||
         !["provisioning", "ready"].includes(String(bootstrap.observed_state))
       ) {
@@ -218,6 +250,12 @@ export class WorkerControlRepository {
       )`;
       await transaction`UPDATE worker_bootstrap_tokens SET used_at=${timestamp.toISOString()}
         WHERE id=${String(bootstrap.id)} AND used_at IS NULL`;
+      await transaction`UPDATE model_releases
+        SET runtime_capabilities=${JSON.stringify(
+          runtimeReleaseManifest(input.capabilities, (bootstrap.manifest ?? {}) as Record<string, unknown>),
+        )},
+            capabilities_status='verified'
+        WHERE id=${input.release_id} AND capabilities_status IN ('pending', 'verified')`;
       await transaction`UPDATE replicas SET observed_state='ready',
         last_observed_at=${timestamp.toISOString()}, version=version+1, updated_at=${timestamp.toISOString()}
         WHERE id=${input.replica_id}`;
@@ -1338,8 +1376,11 @@ export class WorkerControlRepository {
     const staleBefore = new Date(timestamp.getTime() - heartbeatTimeoutSeconds * 1000);
     const orphanBefore = new Date(timestamp.getTime() - orphanGraceSeconds * 1000);
     const unknownRows = await this.sql.begin(async (transaction) => {
-      const rows = await transaction`SELECT id, replica_id FROM workers
-        WHERE status IN ('ready', 'busy', 'draining') AND last_heartbeat_at<${staleBefore.toISOString()}
+      const rows = await transaction`SELECT w.id, w.replica_id FROM workers w
+        JOIN replicas r ON r.id=w.replica_id
+        JOIN model_pools p ON p.id=r.pool_id
+        WHERE p.dispatch_mode<>'direct_comfyui'
+          AND w.status IN ('ready', 'busy', 'draining') AND w.last_heartbeat_at<${staleBefore.toISOString()}
         ORDER BY last_heartbeat_at, id LIMIT ${Math.min(Math.max(limit, 1), 500)} FOR UPDATE SKIP LOCKED`;
       for (const row of rows) {
         await transaction`UPDATE workers SET status='unknown', unknown_since=${timestamp.toISOString()},
@@ -1355,8 +1396,11 @@ export class WorkerControlRepository {
       return rows.length;
     });
     const orphanRows = await this.sql.begin(async (transaction) => {
-      const workers = await transaction`SELECT id, replica_id FROM workers WHERE status='unknown'
-        AND unknown_since<=${orphanBefore.toISOString()} ORDER BY unknown_since, id
+      const workers = await transaction`SELECT w.id, w.replica_id FROM workers w
+        JOIN replicas r ON r.id=w.replica_id
+        JOIN model_pools p ON p.id=r.pool_id
+        WHERE p.dispatch_mode<>'direct_comfyui' AND w.status='unknown'
+        AND w.unknown_since<=${orphanBefore.toISOString()} ORDER BY w.unknown_since, w.id
         LIMIT ${Math.min(Math.max(limit, 1), 500)} FOR UPDATE SKIP LOCKED`;
       let orphaned = 0;
       for (const worker of workers) {

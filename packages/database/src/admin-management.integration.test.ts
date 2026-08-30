@@ -55,6 +55,149 @@ async function fixture() {
 }
 
 describe("AdminManagementService PostgreSQL contract", () => {
+  integrationTest(
+    "takes models out of service, restores the active alias and protects permanent deletion",
+    async () => {
+      if (!database) throw new Error("test database unavailable");
+      const context = await fixture();
+      const resolver: OciImageResolver = {
+        resolve: async (sourceImage) => ({
+          sourceImage,
+          digest: `sha256:${"7".repeat(64)}`,
+          mediaType: "application/vnd.oci.image.manifest.v1+json",
+          configDigest: `sha256:${"8".repeat(64)}`,
+          manifestSizeBytes: 512,
+        }),
+      };
+      const service = new AdminManagementService(
+        database.client,
+        resolver,
+        "management-audit-signing-key-at-least-32-bytes",
+      );
+      const model = await service.createModel(context.actor, context.request, `lifecycle-model-${context.suffix}`, {
+        alias: `lifecycle-video-${context.suffix}`,
+        modality: "video",
+        description: "Lifecycle integration model",
+        reason: "Create lifecycle integration model",
+      });
+      const modelId = String(model.body.id);
+      const release = await service.createRelease(
+        context.actor,
+        context.request,
+        `lifecycle-release-${context.suffix}`,
+        {
+          model_id: modelId,
+          source_image: "registry-reference:5000/astra/model-app:lifecycle",
+          workflow_hash: "9".repeat(64),
+          maturity: "candidate",
+          manifest,
+          reason: "Register lifecycle model release",
+        },
+      );
+      const releaseId = String(release.body.id);
+      await service.approveRelease(context.actor, context.request, `lifecycle-approval-${context.suffix}`, releaseId, {
+        expected_version: 1,
+        decision: "approve",
+        reason: "Approve lifecycle model release",
+      });
+      await database.client`INSERT INTO model_alias_versions (
+      id, project_id, alias, model_id, release_id, version, status, reason, created_by, created_at
+    ) VALUES (
+      ${`aliasver_${context.suffix}`}, ${context.actor.projectId}, ${String(model.body.alias)}, ${modelId},
+      ${releaseId}, 1, 'active', 'Activate lifecycle model release', ${context.actor.actorId}, now()
+    )`;
+      await database.client`UPDATE model_releases SET accept_new_tasks=true WHERE id=${releaseId}`;
+
+      const disabled = await service.updateModel(
+        context.actor,
+        context.request,
+        `lifecycle-disable-${context.suffix}`,
+        modelId,
+        {
+          expected_version: 1,
+          status: "disabled",
+          description: "Lifecycle integration model",
+          reason: "Take lifecycle model out of service",
+        },
+      );
+      expect(disabled.body).toMatchObject({ status: "disabled", version: 2 });
+      expect(
+        Boolean(
+          (await database.client`SELECT accept_new_tasks FROM model_releases WHERE id=${releaseId}`)[0]
+            ?.accept_new_tasks,
+        ),
+      ).toBe(false);
+
+      const enabled = await service.updateModel(
+        context.actor,
+        context.request,
+        `lifecycle-enable-${context.suffix}`,
+        modelId,
+        {
+          expected_version: 2,
+          status: "active",
+          description: "Lifecycle integration model",
+          reason: "Return lifecycle model to service",
+        },
+      );
+      expect(enabled.body).toMatchObject({ status: "active", version: 3 });
+      expect(
+        Boolean(
+          (await database.client`SELECT accept_new_tasks FROM model_releases WHERE id=${releaseId}`)[0]
+            ?.accept_new_tasks,
+        ),
+      ).toBe(true);
+
+      await service.updateModel(context.actor, context.request, `lifecycle-disable-final-${context.suffix}`, modelId, {
+        expected_version: 3,
+        status: "disabled",
+        description: "Lifecycle integration model",
+        reason: "Retire lifecycle model with history",
+      });
+      await expect(
+        service.deleteModel(context.actor, context.request, `lifecycle-delete-blocked-${context.suffix}`, modelId, {
+          expected_version: 4,
+          reason: "Delete lifecycle model permanently",
+        }),
+      ).rejects.toMatchObject({ code: "model_has_dependencies", status: 409 });
+
+      const emptyModel = await service.createModel(context.actor, context.request, `empty-model-${context.suffix}`, {
+        alias: `empty-video-${context.suffix}`,
+        modality: "video",
+        description: "Unused integration model",
+        reason: "Create unused integration model",
+      });
+      const emptyModelId = String(emptyModel.body.id);
+      await expect(
+        service.deleteModel(context.actor, context.request, `empty-delete-active-${context.suffix}`, emptyModelId, {
+          expected_version: 1,
+          reason: "Delete active unused model",
+        }),
+      ).rejects.toMatchObject({ code: "model_must_be_disabled", status: 409 });
+      await service.updateModel(context.actor, context.request, `empty-disable-${context.suffix}`, emptyModelId, {
+        expected_version: 1,
+        status: "disabled",
+        description: "Unused integration model",
+        reason: "Take unused model out of service",
+      });
+      const deleted = await service.deleteModel(
+        context.actor,
+        context.request,
+        `empty-delete-${context.suffix}`,
+        emptyModelId,
+        { expected_version: 2, reason: "Delete unused model permanently" },
+      );
+      expect(deleted.body).toMatchObject({ id: emptyModelId, object: "model.deleted", deleted: true });
+      expect((await database.client`SELECT id FROM models WHERE id=${emptyModelId}`).length).toBe(0);
+      expect(
+        (
+          await database.client`SELECT action FROM audit_events
+            WHERE project_id=${context.actor.projectId} AND resource_id=${emptyModelId} AND action='model.delete'`
+        ).length,
+      ).toBe(1);
+    },
+  );
+
   integrationTest("freezes an OCI digest, converges idempotency and records approval atomically", async () => {
     if (!database) throw new Error("test database unavailable");
     const context = await fixture();
@@ -139,6 +282,124 @@ describe("AdminManagementService PostgreSQL contract", () => {
     expect(audits.map((row) => row.action)).toEqual(["model.create", "release.approved", "release.create"]);
   });
 
+  integrationTest("edits disabled pools and protects pool history from permanent deletion", async () => {
+    if (!database) throw new Error("test database unavailable");
+    const context = await fixture();
+    const resolver: OciImageResolver = {
+      resolve: async (sourceImage) => ({
+        sourceImage,
+        digest: `sha256:${"3".repeat(64)}`,
+        mediaType: "application/vnd.oci.image.manifest.v1+json",
+        configDigest: `sha256:${"4".repeat(64)}`,
+        manifestSizeBytes: 512,
+      }),
+    };
+    const service = new AdminManagementService(
+      database.client,
+      resolver,
+      "management-audit-signing-key-at-least-32-bytes",
+    );
+    const model = await service.createModel(context.actor, context.request, `pool-model-${context.suffix}`, {
+      alias: `pool-video-${context.suffix}`,
+      modality: "video",
+      description: "Pool lifecycle model",
+      reason: "Create pool lifecycle model",
+    });
+    const release = await service.createRelease(context.actor, context.request, `pool-release-${context.suffix}`, {
+      model_id: String(model.body.id),
+      source_image: "registry-reference:5000/astra/model-app:pool-lifecycle",
+      workflow_hash: "5".repeat(64),
+      maturity: "candidate",
+      manifest,
+      reason: "Create pool lifecycle release",
+    });
+    await service.approveRelease(
+      context.actor,
+      context.request,
+      `pool-approval-${context.suffix}`,
+      String(release.body.id),
+      { expected_version: 1, decision: "approve", reason: "Approve pool lifecycle release" },
+    );
+    const provider = `reference_pool_${context.suffix}`;
+    const regions = [`region_pool_a_${context.suffix}`, `region_pool_b_${context.suffix}`];
+    await database.client.begin(async (transaction) => {
+      for (const [index, region] of regions.entries()) {
+        await transaction`INSERT INTO provider_regions (id, provider, name, status, created_at, updated_at)
+          VALUES (${region}, ${provider}, ${`Pool Region ${index}`}, 'healthy', now(), now())`;
+        await transaction`INSERT INTO provider_inventory (
+            id, provider, region_id, gpu_sku, gpu_memory_bytes, available_replicas,
+            price_per_gpu_hour_minor, currency, snapshot_version, observed_at, created_at
+          ) VALUES (
+            ${`inventory_pool_${index}_${context.suffix}`}, ${provider}, ${region}, 'rtx5090', 34359738368,
+            10, 300, 'CNY', ${`snapshot_pool_${context.suffix}`}, now(), now()
+          )`;
+      }
+    });
+    const createPool = (key: string) =>
+      service.createPool(context.actor, context.request, `${key}-${context.suffix}`, {
+        release_id: String(release.body.id),
+        provider,
+        region_id: regions[0] ?? "",
+        gpu_sku: "rtx5090",
+        execution_mode: "deployment",
+        reason: "Create unused lifecycle model pool",
+      });
+    const usedPool = await createPool("used-pool");
+    const usedPoolId = String(usedPool.body.id);
+    const updated = await service.updatePool(
+      context.actor,
+      context.request,
+      `edit-pool-${context.suffix}`,
+      usedPoolId,
+      {
+        expected_version: 1,
+        gpu_targets: [
+          { provider, region_id: regions[0] ?? "", gpu_sku: "rtx5090" },
+          { provider, region_id: regions[1] ?? "", gpu_sku: "rtx5090" },
+        ],
+        execution_mode: "batch",
+        reason: "Move the disabled pool to both regions",
+      },
+    );
+    expect(updated.body).toMatchObject({ version: 2, execution_mode: "batch", status: "disabled" });
+    expect(updated.body.gpu_targets).toHaveLength(2);
+    await service.validatePolicy(context.actor, context.request, `used-policy-${context.suffix}`, {
+      policy_type: "retry",
+      pool_id: usedPoolId,
+      configuration: {
+        max_attempts: 2,
+        initial_backoff_seconds: 5,
+        max_backoff_seconds: 60,
+        retryable_codes: ["worker_lost"],
+      },
+      reason: "Create pool history before deletion",
+    });
+    await expect(
+      service.deletePool(context.actor, context.request, `delete-used-pool-${context.suffix}`, usedPoolId, {
+        expected_version: 2,
+        reason: "Attempt to delete a pool with history",
+      }),
+    ).rejects.toMatchObject({ code: "pool_has_dependencies", status: 409 });
+
+    const emptyPool = await createPool("empty-pool");
+    const emptyPoolId = String(emptyPool.body.id);
+    const deleted = await service.deletePool(
+      context.actor,
+      context.request,
+      `delete-empty-pool-${context.suffix}`,
+      emptyPoolId,
+      { expected_version: 1, reason: "Delete the unused disabled pool" },
+    );
+    expect(deleted.body).toMatchObject({ id: emptyPoolId, object: "model_pool.deleted", deleted: true });
+    expect((await database.client`SELECT id FROM model_pools WHERE id=${emptyPoolId}`).length).toBe(0);
+    expect(
+      (
+        await database.client`SELECT action FROM audit_events
+          WHERE project_id=${context.actor.projectId} AND resource_id=${emptyPoolId} AND action='pool.delete'`
+      ).length,
+    ).toBe(1);
+  });
+
   integrationTest("requires validated previews and all policy classes before traffic activation", async () => {
     if (!database) throw new Error("test database unavailable");
     const context = await fixture();
@@ -177,10 +438,23 @@ describe("AdminManagementService PostgreSQL contract", () => {
       String(release.body.id),
       { expected_version: 1, decision: "approve", reason: "Approve policy release" },
     );
+    const provider = `reference_${context.suffix}`;
+    const region = `region_${context.suffix}`;
+    await database.client.begin(async (transaction) => {
+      await transaction`INSERT INTO provider_regions (id, provider, name, status, created_at, updated_at)
+        VALUES (${region}, ${provider}, 'Policy Test Region', 'healthy', now(), now())`;
+      await transaction`INSERT INTO provider_inventory (
+          id, provider, region_id, gpu_sku, gpu_memory_bytes, available_replicas,
+          price_per_gpu_hour_minor, currency, snapshot_version, observed_at, created_at
+        ) VALUES (
+          ${`inventory_${context.suffix}`}, ${provider}, ${region}, 'rtx5090', 34359738368, 10,
+          300, 'CNY', ${`snapshot_${context.suffix}`}, now(), now()
+        )`;
+    });
     const pool = await service.createPool(context.actor, context.request, `pool-key-${context.suffix}`, {
       release_id: String(release.body.id),
-      provider: "reference",
-      region_id: "region_local",
+      provider,
+      region_id: region,
       gpu_sku: "rtx5090",
       execution_mode: "deployment",
       reason: "Create capacity pool",
@@ -207,7 +481,7 @@ describe("AdminManagementService PostgreSQL contract", () => {
       },
       budget: { currency: "CNY", hourly_limit_minor: 3000, daily_limit_minor: 30000, minimum_margin_minor: 10 },
       region: {
-        allowed_regions: ["region_local"],
+        allowed_regions: [region],
         max_price_per_gpu_hour_minor: 300,
         completion_weight: 5,
         cost_weight: 5,
@@ -373,6 +647,12 @@ describe("AdminManagementService PostgreSQL contract", () => {
       execution_mode: "deployment",
       reason: "Create rollout source pool",
     });
+    await database.client`INSERT INTO pool_deployments (
+        pool_id, project_id, release_id, image_digest, accept_new_tasks, accept_existing_tasks, version, updated_at, created_at
+      ) VALUES (
+        ${String(pool.body.id)}, ${context.actor.projectId}, ${String(source.body.id)}, ${String(source.body.image_digest)},
+        true, true, 1, now(), now()
+      )`;
     const configurations: Record<string, Record<string, unknown>> = {
       capacity: {
         min_replicas: 0,
@@ -513,7 +793,8 @@ describe("AdminManagementService PostgreSQL contract", () => {
     expect(reversed.body).toMatchObject({ status: "rolling_back", direction: "rollback", version: 4 });
     const aliases = await database.client`SELECT release_id FROM model_alias_versions
       WHERE project_id=${context.actor.projectId} AND alias=${String(model.body.alias)} AND status='active'`;
-    expect(aliases[0]?.release_id).toBe(source.body.id);
+    // Pool rollouts replace the pool image only; model aliases are independent.
+    expect(aliases).toHaveLength(0);
     const events = await database.client`SELECT event_type FROM rollout_events
       WHERE rollout_id=${String(rollout.body.id)} ORDER BY created_at, id`;
     expect(events.map((row) => row.event_type)).toEqual([

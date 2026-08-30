@@ -21,7 +21,9 @@ export type AdminResource =
   | "policy_previews"
   | "release_approvals"
   | "capacity_plans"
-  | "api_keys";
+  | "api_keys"
+  | "worker_endpoints"
+  | "dispatch_attempts";
 export type AdminListResource = Exclude<AdminResource, "tasks">;
 
 export type AdminListResult = Readonly<{
@@ -47,6 +49,8 @@ const tableByResource: Readonly<Record<Exclude<AdminResource, "tasks" | "regions
   release_approvals: "release_approvals",
   capacity_plans: "capacity_plans",
   api_keys: "api_keys",
+  worker_endpoints: "worker_endpoints",
+  dispatch_attempts: "dispatch_attempts",
 };
 
 const unix = (value: unknown): number | null =>
@@ -152,6 +156,33 @@ export class AdminQueryService {
         WHERE organization_id=${context.organizationId} AND project_id=${context.projectId}
           AND (${cursor?.createdAt ?? null}::timestamptz IS NULL OR (created_at, id) < (${cursor?.createdAt ?? null}::timestamptz, ${cursor?.id ?? ""}))
         ORDER BY created_at DESC, id DESC LIMIT ${limit + 1}`;
+    } else if (resource === "pools") {
+      rows = await this.sql`SELECT p.*, d.release_id AS current_release_id,
+          d.image_digest AS current_image_digest, d.accept_new_tasks AS current_accept_new_tasks,
+          d.accept_existing_tasks AS current_accept_existing_tasks, d.version AS deployment_version,
+          r.alias AS current_model_alias, r.model_id AS current_model_id,
+          (SELECT count(*)::int FROM replicas rp WHERE rp.pool_id=p.id AND rp.desired_state<>'terminated') AS replica_count,
+          (SELECT count(*)::int FROM replicas rp WHERE rp.pool_id=p.id AND rp.observed_state IN ('ready','busy')) AS ready_replica_count
+        FROM model_pools p LEFT JOIN pool_deployments d ON d.pool_id=p.id
+        LEFT JOIN model_releases r ON r.id=d.release_id
+        WHERE p.project_id=${context.projectId}
+          AND (${cursor?.createdAt ?? null}::timestamptz IS NULL OR (p.created_at, p.id) < (${cursor?.createdAt ?? null}::timestamptz, ${cursor?.id ?? ""}))
+        ORDER BY p.created_at DESC, p.id DESC LIMIT ${limit + 1}`;
+    } else if (resource === "worker_endpoints") {
+      rows = await this.sql`SELECT e.*, r.pool_id, r.release_id, r.provider, p.project_id,
+          a.id AS current_attempt_id, a.status AS current_attempt_status
+        FROM worker_endpoints e JOIN replicas r ON r.id=e.replica_id JOIN model_pools p ON p.id=r.pool_id
+        LEFT JOIN attempts a ON a.replica_id=r.id AND a.status IN ('reserved','leased','running','unknown')
+        WHERE p.project_id=${context.projectId}
+          AND (${cursor?.createdAt ?? null}::timestamptz IS NULL OR (e.created_at, e.id) < (${cursor?.createdAt ?? null}::timestamptz, ${cursor?.id ?? ""}))
+        ORDER BY e.created_at DESC, e.id DESC LIMIT ${limit + 1}`;
+    } else if (resource === "dispatch_attempts") {
+      rows = await this.sql`SELECT d.*, a.task_id, a.replica_id, r.pool_id, p.project_id
+        FROM dispatch_attempts d JOIN attempts a ON a.id=d.attempt_id
+        JOIN replicas r ON r.id=a.replica_id JOIN model_pools p ON p.id=r.pool_id
+        WHERE p.project_id=${context.projectId}
+          AND (${cursor?.createdAt ?? null}::timestamptz IS NULL OR (d.created_at, d.id) < (${cursor?.createdAt ?? null}::timestamptz, ${cursor?.id ?? ""}))
+        ORDER BY d.created_at DESC, d.id DESC LIMIT ${limit + 1}`;
     } else if (
       [
         "models",
@@ -180,13 +211,39 @@ export class AdminQueryService {
           AND (${cursor?.createdAt ?? null}::timestamptz IS NULL OR (r.created_at, r.id) < (${cursor?.createdAt ?? null}::timestamptz, ${cursor?.id ?? ""}))
         ORDER BY r.created_at DESC, r.id DESC LIMIT ${limit + 1}`;
     } else if (resource === "replicas") {
-      rows = await this.sql`SELECT r.* FROM replicas r JOIN model_pools p ON p.id=r.pool_id
+      rows = await this.sql`SELECT r.*, p.project_id, p.id AS pool_id, p.execution_mode,
+          mr.model_id, mr.alias AS model_alias, mr.source_image, mr.image_digest AS release_image_digest,
+          w.id AS worker_id, w.status AS worker_status, w.last_heartbeat_at,
+          (r.observed_state IN ('ready','busy') AND w.status IN ('ready','busy')) AS ready,
+          CASE WHEN r.observed_state IN ('failed','unknown') OR w.status IN ('unknown','offline') THEN 'unhealthy'
+               WHEN r.observed_state='draining' OR w.status IN ('draining','drained') THEN 'draining'
+               WHEN r.observed_state IN ('ready','busy') AND w.status IN ('ready','busy') THEN 'healthy'
+               ELSE 'starting' END AS health_status,
+          po.id AS provider_operation_id, po.operation_type AS provider_operation_type,
+          po.status AS provider_operation_status, po.provider_resource_id AS operation_provider_resource_id
+        FROM replicas r JOIN model_pools p ON p.id=r.pool_id
+        LEFT JOIN model_releases mr ON mr.id=r.release_id
+        LEFT JOIN workers w ON w.replica_id=r.id
+        LEFT JOIN LATERAL (SELECT id, operation_type, status, provider_resource_id FROM provider_operations
+          WHERE resource_type='replica' AND resource_id=r.id ORDER BY created_at DESC, id DESC LIMIT 1) po ON true
         WHERE p.project_id=${context.projectId}
           AND (${cursor?.createdAt ?? null}::timestamptz IS NULL OR (r.created_at, r.id) < (${cursor?.createdAt ?? null}::timestamptz, ${cursor?.id ?? ""}))
         ORDER BY r.created_at DESC, r.id DESC LIMIT ${limit + 1}`;
     } else {
-      rows = await this.sql`SELECT w.* FROM workers w
+      rows = await this.sql`SELECT w.*, r.pool_id, r.provider, r.region_id, r.gpu_sku, r.gpu_count,
+          r.image_digest, r.observed_state AS replica_observed_state, p.project_id,
+          mr.model_id, mr.alias AS model_alias, mr.source_image,
+          (r.observed_state IN ('ready','busy') AND w.status IN ('ready','busy')) AS ready,
+          CASE WHEN r.observed_state IN ('failed','unknown') OR w.status IN ('unknown','offline') THEN 'unhealthy'
+               WHEN r.observed_state='draining' OR w.status IN ('draining','drained') THEN 'draining'
+               WHEN r.observed_state IN ('ready','busy') AND w.status IN ('ready','busy') THEN 'healthy'
+               ELSE 'starting' END AS health_status,
+          po.id AS provider_operation_id, po.status AS provider_operation_status
+        FROM workers w
         JOIN replicas r ON r.id=w.replica_id JOIN model_pools p ON p.id=r.pool_id
+        LEFT JOIN model_releases mr ON mr.id=w.release_id
+        LEFT JOIN LATERAL (SELECT id, status FROM provider_operations
+          WHERE resource_type='replica' AND resource_id=r.id ORDER BY created_at DESC, id DESC LIMIT 1) po ON true
         WHERE p.project_id=${context.projectId}
           AND (${cursor?.createdAt ?? null}::timestamptz IS NULL OR (w.created_at, w.id) < (${cursor?.createdAt ?? null}::timestamptz, ${cursor?.id ?? ""}))
         ORDER BY w.created_at DESC, w.id DESC LIMIT ${limit + 1}`;

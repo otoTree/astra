@@ -58,6 +58,7 @@ export class DeterministicProviderAdapter implements ProviderAdapter {
         {
           region: "reference-region",
           gpuSku: "reference-gpu",
+          gpuCount: 1,
           gpuMemoryBytes: 32 * 1024 * 1024 * 1024,
           availableReplicas: 100,
           pricePerGpuHourMinor: 300,
@@ -69,11 +70,11 @@ export class DeterministicProviderAdapter implements ProviderAdapter {
   }
 
   async prewarmImage(
-    input: Readonly<{ imageDigest: string; region: string; gpuSku: string }>,
+    input: Readonly<{ imageDigest: string; region: string; gpuSku: string; gpuCount?: number }>,
     context: ProviderOperationContext,
   ): Promise<ProviderImageWarmup> {
     this.ensureAvailable(context);
-    const fingerprint = JSON.stringify(input);
+    const fingerprint = JSON.stringify({ ...input, gpuCount: input.gpuCount ?? 1 });
     const existing = this.operationResults.get(context.operationId);
     if (existing) {
       if (existing.kind !== "warmup" || existing.fingerprint !== fingerprint) {
@@ -86,6 +87,7 @@ export class DeterministicProviderAdapter implements ProviderAdapter {
       imageDigest: input.imageDigest,
       region: input.region,
       gpuSku: input.gpuSku,
+      gpuCount: input.gpuCount ?? 1,
       state: "ready",
     };
     this.warmups.set(warmup.id, warmup);
@@ -94,11 +96,11 @@ export class DeterministicProviderAdapter implements ProviderAdapter {
   }
 
   async provisionReplica(
-    input: Readonly<{ imageDigest: string; region: string; gpuSku: string }>,
+    input: Readonly<{ imageDigest: string; region: string; gpuSku: string; gpuCount?: number }>,
     context: ProviderOperationContext,
   ): Promise<ProviderReplica> {
     this.ensureAvailable(context);
-    const fingerprint = JSON.stringify(input);
+    const fingerprint = JSON.stringify({ ...input, gpuCount: input.gpuCount ?? 1 });
     const existing = this.operationResults.get(context.operationId);
     if (existing) {
       if (existing.kind !== "replica" || existing.fingerprint !== fingerprint) {
@@ -111,6 +113,7 @@ export class DeterministicProviderAdapter implements ProviderAdapter {
       provider: "reference",
       region: input.region,
       gpuSku: input.gpuSku,
+      gpuCount: input.gpuCount ?? 1,
       imageDigest: input.imageDigest,
       state: "ready",
     };

@@ -19,6 +19,7 @@ export type CapacityReplica = Readonly<{
   replicaId: string;
   regionId: string;
   gpuSku: string;
+  gpuCount?: number;
   maximumConcurrency: number;
   runningSlots: number;
   reservedSlots: number;
@@ -33,6 +34,7 @@ export type CapacityOffer = Readonly<{
   provider: string;
   regionId: string;
   gpuSku: string;
+  gpuCount?: number;
   availableReplicas: number;
   pricePerGpuHourMinor: number;
   coldStartSeconds: number;
@@ -88,6 +90,7 @@ export type CapacitySnapshot = Readonly<{
   arrivalGpuSecondsPerSecondP75: number;
   approvedMaxConcurrency: number;
   replicaGpuSku: string;
+  replicaGpuCount?: number;
   replicaProvider: string;
   offers: readonly CapacityOffer[];
   budgetRemainingMinor: number;
@@ -106,6 +109,7 @@ export type PlacementDecision = Readonly<{
   provider: string;
   regionId: string;
   gpuSku: string;
+  gpuCount: number;
   score: number;
   estimatedCostMinor: number;
   estimatedCompletionSeconds: number;
@@ -268,8 +272,9 @@ const placement = (
     provider: winner.provider,
     regionId: winner.regionId,
     gpuSku: winner.gpuSku,
+    gpuCount: winner.gpuCount ?? 1,
     score: score(winner),
-    estimatedCostMinor: Math.ceil((winner.pricePerGpuHourMinor * replicas * horizon) / 3600),
+    estimatedCostMinor: Math.ceil((winner.pricePerGpuHourMinor * (winner.gpuCount ?? 1) * replicas * horizon) / 3600),
     estimatedCompletionSeconds: winner.coldStartSeconds + queueWaitSeconds,
     reasons: [
       "hardware_compatible",

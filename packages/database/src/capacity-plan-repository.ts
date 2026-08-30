@@ -8,6 +8,7 @@ export type CapacityPoolSnapshot = Readonly<{
   provider: string;
   regionId: string;
   gpuSku: string;
+  gpuCount?: number;
   policyVersionId?: string;
   policy: Record<string, unknown>;
   currentReadyReplicas: number;
@@ -24,6 +25,7 @@ export type CapacityPoolSnapshot = Readonly<{
     replicaId: string;
     regionId: string;
     gpuSku: string;
+    gpuCount: number;
     maximumConcurrency: number;
     runningSlots: number;
     reservedSlots: number;
@@ -37,6 +39,7 @@ export type CapacityPoolSnapshot = Readonly<{
     provider: string;
     regionId: string;
     gpuSku: string;
+    gpuCount: number;
     availableReplicas: number;
     pricePerGpuHourMinor: number;
     coldStartSeconds: number;
@@ -57,12 +60,13 @@ export class CapacityPlanRepository {
   async activePoolSnapshots(limit = 100): Promise<readonly CapacityPoolSnapshot[]> {
     const timestamp = this.now();
     const pools = await this
-      .sql`SELECT p.id, p.project_id, p.release_id, p.provider, p.region_id, p.gpu_sku, p.gpu_targets,
+      .sql`SELECT p.id, p.project_id, d.release_id, p.provider, p.region_id, p.gpu_sku, p.gpu_count, p.gpu_targets,
         p.status, p.version, mr.manifest,
         pv.id AS policy_version_id, pv.configuration, rp.configuration AS region_configuration,
         (SELECT count(*)::int FROM replicas r WHERE r.pool_id=p.id AND r.observed_state IN ('ready','busy')) AS ready_replicas,
         (SELECT count(*)::int FROM replicas r WHERE r.pool_id=p.id AND r.desired_state<>'terminated') AS desired_replicas
-      FROM model_pools p JOIN model_releases mr ON mr.id=p.release_id
+      FROM model_pools p JOIN pool_deployments d ON d.pool_id=p.id
+        JOIN model_releases mr ON mr.id=d.release_id
       LEFT JOIN LATERAL (
         SELECT id, configuration FROM policy_versions
         WHERE pool_id=p.id AND policy_type='capacity' AND status='published'
@@ -78,7 +82,7 @@ export class CapacityPlanRepository {
     const snapshots: CapacityPoolSnapshot[] = [];
     for (const pool of pools) {
       const poolId = String(pool.id);
-      const replicas = await this.sql`SELECT r.id, r.region_id, r.gpu_sku, r.rollout_reserved,
+      const replicas = await this.sql`SELECT r.id, r.region_id, r.gpu_sku, r.gpu_count, r.rollout_reserved,
           r.observed_state, r.idle_since, r.ready_at, r.last_scale_action_at,
           (SELECT count(*)::int FROM attempts a WHERE a.replica_id=r.id AND a.status IN ('running','leased')) AS running_slots,
           (SELECT count(*)::int FROM attempts a WHERE a.replica_id=r.id AND a.status='reserved') AS reserved_slots,
@@ -100,12 +104,27 @@ export class CapacityPlanRepository {
       const providers = [...new Set(targets.map((target) => String(target.provider)).filter(Boolean))];
       const regions = [...new Set(targets.map((target) => String(target.region_id)).filter(Boolean))];
       const skus = [...new Set(targets.map((target) => String(target.gpu_sku)).filter(Boolean))];
-      const offers = await this.sql`SELECT provider, region_id, gpu_sku, available_replicas,
+      const gpuCounts = [...new Set(targets.map((target) => Number(target.gpu_count ?? 1)).filter(Number.isInteger))];
+      const targetKeys = new Set(
+        targets.map(
+          (target) =>
+            `${String(target.provider)}|${String(target.region_id)}|${String(target.gpu_sku)}|${Number(target.gpu_count ?? 1)}`,
+        ),
+      );
+      const offerRows = await this.sql`SELECT provider, region_id, gpu_sku, gpu_count, available_replicas,
           price_per_gpu_hour_minor, observed_at FROM provider_inventory
         WHERE provider=ANY(${this.sql.array(providers.length ? providers : [String(pool.provider)])}::text[])
           AND region_id=ANY(${this.sql.array(regions.length ? regions : [String(pool.region_id)])}::text[])
           AND gpu_sku=ANY(${this.sql.array(skus.length ? skus : [String(pool.gpu_sku)])}::text[])
+          AND gpu_count=ANY(${this.sql.array(gpuCounts.length ? gpuCounts : [Number(pool.gpu_count)])}::int[])
         ORDER BY provider, region_id`;
+      const offers = offerRows.filter(
+        (row) =>
+          targets.length === 0 ||
+          targetKeys.has(
+            `${String(row.provider)}|${String(row.region_id)}|${String(row.gpu_sku)}|${Number(row.gpu_count)}`,
+          ),
+      );
       const capacityPolicy = (pool.configuration ?? {}) as Record<string, unknown>;
       const regionPolicy = (pool.region_configuration ?? {}) as Record<string, unknown>;
       const policy: Record<string, unknown> = {
@@ -124,6 +143,7 @@ export class CapacityPlanRepository {
         provider: String(pool.provider),
         regionId: String(pool.region_id),
         gpuSku: String(pool.gpu_sku),
+        gpuCount: Number(pool.gpu_count),
         ...(pool.policy_version_id ? { policyVersionId: String(pool.policy_version_id) } : {}),
         policy,
         currentReadyReplicas: Number(pool.ready_replicas),
@@ -150,6 +170,7 @@ export class CapacityPlanRepository {
           replicaId: String(row.id),
           regionId: String(row.region_id),
           gpuSku: String(row.gpu_sku),
+          gpuCount: Number(row.gpu_count),
           maximumConcurrency: Math.max(1, Number(row.maximum_concurrency)),
           runningSlots: Number(row.running_slots),
           reservedSlots: Number(row.reserved_slots),
@@ -165,6 +186,7 @@ export class CapacityPlanRepository {
           provider: String(row.provider),
           regionId: String(row.region_id),
           gpuSku: String(row.gpu_sku),
+          gpuCount: Number(row.gpu_count),
           availableReplicas: Number(row.available_replicas),
           pricePerGpuHourMinor: Number(row.price_per_gpu_hour_minor),
           coldStartSeconds: Number(policy.provisioning_p90_seconds ?? 300),

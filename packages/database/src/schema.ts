@@ -244,6 +244,28 @@ export const attempts = pgTable(
   }),
 );
 
+export const dispatchAttempts = pgTable(
+  "dispatch_attempts",
+  {
+    id: text("id").primaryKey(),
+    attemptId: text("attempt_id").notNull().unique(),
+    executionKey: text("execution_key").notNull().unique(),
+    endpointId: text("endpoint_id").notNull(),
+    endpointGeneration: integer("endpoint_generation").notNull(),
+    requestHash: text("request_hash").notNull(),
+    remotePromptId: text("remote_prompt_id"),
+    status: text("status").notNull().default("pending"),
+    retryCount: integer("retry_count").notNull().default(0),
+    lastError: jsonb("last_error"),
+    submittedAt: timestamp("submitted_at", { withTimezone: true }),
+    lastPolledAt: timestamp("last_polled_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [index("dispatch_attempts_status_idx").on(table.status, table.updatedAt)],
+);
+
 export const leases = pgTable("leases", {
   id: text("id").primaryKey(),
   attemptId: text("attempt_id").notNull().unique(),
@@ -361,6 +383,12 @@ export const modelReleases = pgTable("model_releases", {
   manifestDigest: text("manifest_digest").notNull(),
   manifestMediaType: text("manifest_media_type").notNull(),
   configDigest: text("config_digest").notNull(),
+  capabilitiesStatus: text("capabilities_status").notNull().default("verified"),
+  dispatchMode: text("dispatch_mode").notNull().default("worker_agent"),
+  workflowProfile: text("workflow_profile").notNull().default("minimax-h3-ref2va"),
+  comfyuiPort: integer("comfyui_port").notNull().default(8188),
+  maxConcurrency: integer("max_concurrency").notNull().default(1),
+  runtimeCapabilities: jsonb("runtime_capabilities"),
   status: text("status").notNull(),
   version: integer("version").notNull(),
   acceptNewTasks: boolean("accept_new_tasks").notNull().default(false),
@@ -534,6 +562,7 @@ export const providerInventory = pgTable("provider_inventory", {
   provider: text("provider").notNull(),
   regionId: text("region_id").notNull(),
   gpuSku: text("gpu_sku").notNull(),
+  gpuCount: integer("gpu_count").notNull().default(1),
   gpuMemoryBytes: bigint("gpu_memory_bytes", { mode: "number" }).notNull(),
   availableReplicas: integer("available_replicas").notNull(),
   pricePerGpuHourMinor: bigint("price_per_gpu_hour_minor", { mode: "number" }).notNull(),
@@ -616,17 +645,32 @@ export const providerSyncRequests = pgTable("provider_sync_requests", {
 export const modelPools = pgTable("model_pools", {
   id: text("id").primaryKey(),
   projectId: text("project_id").notNull(),
-  releaseId: text("release_id").notNull(),
+  // Nullable legacy column. Current deployment lives in poolDeployments.
+  releaseId: text("release_id"),
   provider: text("provider").notNull(),
   regionId: text("region_id").notNull(),
   gpuSku: text("gpu_sku").notNull(),
+  gpuCount: integer("gpu_count").notNull().default(1),
   gpuTargets: jsonb("gpu_targets").notNull().default([]),
   executionMode: text("execution_mode").notNull(),
+  dispatchMode: text("dispatch_mode").notNull().default("worker_agent"),
   status: text("status").notNull(),
   version: integer("version").notNull(),
   createdBy: text("created_by"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+});
+
+export const poolDeployments = pgTable("pool_deployments", {
+  poolId: text("pool_id").primaryKey(),
+  projectId: text("project_id").notNull(),
+  releaseId: text("release_id").notNull(),
+  imageDigest: text("image_digest").notNull(),
+  acceptNewTasks: boolean("accept_new_tasks").notNull().default(false),
+  acceptExistingTasks: boolean("accept_existing_tasks").notNull().default(true),
+  version: integer("version").notNull().default(1),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
 });
 
 export const adminIdempotencyRecords = pgTable(
@@ -709,6 +753,7 @@ export const replicas = pgTable("replicas", {
   providerResourceId: text("provider_resource_id"),
   regionId: text("region_id").notNull(),
   gpuSku: text("gpu_sku").notNull(),
+  gpuCount: integer("gpu_count").notNull().default(1),
   imageDigest: text("image_digest").notNull(),
   rolloutId: text("rollout_id"),
   rolloutStepId: text("rollout_step_id"),
@@ -723,6 +768,32 @@ export const replicas = pgTable("replicas", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
 });
+
+export const workerEndpoints = pgTable(
+  "worker_endpoints",
+  {
+    id: text("id").primaryKey(),
+    replicaId: text("replica_id").notNull(),
+    providerResourceId: text("provider_resource_id").notNull(),
+    scheme: text("scheme").notNull(),
+    host: text("host").notNull(),
+    port: integer("port").notNull(),
+    baseUrl: text("base_url").notNull(),
+    source: text("source").notNull(),
+    status: text("status").notNull().default("unknown"),
+    generation: integer("generation").notNull().default(1),
+    lastProbeAt: timestamp("last_probe_at", { withTimezone: true }),
+    lastSuccessAt: timestamp("last_success_at", { withTimezone: true }),
+    consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("worker_endpoints_replica_generation_key").on(table.replicaId, table.generation),
+    index("worker_endpoints_status_idx").on(table.status, table.updatedAt),
+  ],
+);
 
 export const capacityPlans = pgTable("capacity_plans", {
   id: text("id").primaryKey(),
@@ -856,6 +927,7 @@ export const modelRollouts = pgTable("model_rollouts", {
   provider: text("provider").notNull(),
   regionId: text("region_id").notNull(),
   gpuSku: text("gpu_sku").notNull(),
+  gpuCount: integer("gpu_count").notNull().default(1),
   previewId: text("preview_id"),
   sourceReleaseId: text("source_release_id"),
   targetReleaseId: text("target_release_id").notNull(),

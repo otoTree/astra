@@ -10,6 +10,9 @@ export type ProviderOperationPayload = Readonly<{
   image_reference?: string;
   region?: string;
   gpu_sku?: string;
+  gpu_count?: number;
+  comfyui_port?: number;
+  remote_ports?: number[];
   provider_resource_id?: string;
   environment_secret_id?: string;
   environment?: Readonly<Record<string, string>>;
@@ -51,7 +54,12 @@ const requestHash = (value: unknown): string =>
 const validatePayload = (type: ProviderOperationType, payload: ProviderOperationPayload): void => {
   const imageOperation = type === "prewarm" || type === "provision";
   if (imageOperation) {
-    if (!payload.image_digest?.startsWith("sha256:") || !payload.region || !payload.gpu_sku) {
+    if (
+      !payload.image_digest?.startsWith("sha256:") ||
+      !payload.region ||
+      !payload.gpu_sku ||
+      (payload.gpu_count !== undefined && (!Number.isInteger(payload.gpu_count) || Number(payload.gpu_count) < 1))
+    ) {
       throw new Error("invalid_provider_image_operation_payload");
     }
   } else if (!payload.provider_resource_id) {
@@ -238,7 +246,7 @@ export class ProviderOperationRepository {
     result: Readonly<{
       providerResourceId?: string;
       providerState?: string;
-      response: Readonly<Record<string, string | number | boolean | null>>;
+      response: Readonly<Record<string, unknown>>;
       costMinor?: number;
       currency?: string;
     }>,
@@ -273,6 +281,30 @@ export class ProviderOperationRepository {
             observed_state=${observed}, last_observed_at=${timestamp.toISOString()},
             version=version+1, updated_at=${timestamp.toISOString()}
           WHERE id=${claim.resourceId} AND provider=${claim.provider}`;
+        if (claim.operationType === "terminate") {
+          await transaction`UPDATE worker_endpoints SET status='expired',
+              expires_at=COALESCE(expires_at, ${timestamp.toISOString()}),
+              updated_at=${timestamp.toISOString()}
+            WHERE replica_id=${claim.resourceId} AND status NOT IN ('expired','draining')`;
+        }
+        const endpoints = Array.isArray(result.response.endpoints) ? result.response.endpoints : [];
+        for (const endpoint of endpoints) {
+          if (!endpoint || typeof endpoint !== "object") continue;
+          const item = endpoint as Record<string, unknown>;
+          if (typeof item.base_url !== "string" || typeof item.host !== "string" || !Number.isInteger(item.port))
+            continue;
+          const existing =
+            await transaction`SELECT COALESCE(max(generation), 0)::int AS generation FROM worker_endpoints WHERE replica_id=${claim.resourceId}`;
+          const generation = Number(existing[0]?.generation ?? 0) + 1;
+          await transaction`INSERT INTO worker_endpoints (
+              id, replica_id, provider_resource_id, scheme, host, port, base_url, source, status,
+              generation, consecutive_failures, created_at, updated_at
+            ) VALUES (
+              ${this.createId("endpoint")}, ${claim.resourceId}, ${result.providerResourceId ?? claim.providerResourceId ?? ""},
+              ${item.scheme === "https" ? "https" : "http"}, ${item.host}, ${Number(item.port)}, ${item.base_url},
+              'provider_remote_port', 'active', ${generation}, 0, ${timestamp.toISOString()}, ${timestamp.toISOString()}
+            )`;
+        }
       }
       return true;
     });

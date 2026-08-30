@@ -1,17 +1,17 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import type postgres from "postgres";
-import Ajv from "ajv";
 import {
-  inputMediaTypeForContentType,
-  resolveVideoGenerationRequest,
-  secureRandomSeed,
   type ImageEditRequest,
   type ImageGenerationRequest,
+  inputMediaTypeForContentType,
   type ResolvedVideoGenerationRequest,
+  resolveVideoGenerationRequest,
+  secureRandomSeed,
   type TaskStatus,
   type VideoEditRequest,
   type VideoGenerationRequest,
 } from "@astra/contracts";
+import Ajv from "ajv";
+import type postgres from "postgres";
 import { RequestCipher } from "./request-cipher.ts";
 
 type SqlClient = ReturnType<typeof postgres>;
@@ -39,6 +39,8 @@ export type CreatedTask = Readonly<{
   created_at: number;
   updated_at: number;
   completed_at: number | null;
+  started_at?: number | null;
+  generation_duration_seconds?: number | null;
   expires_at: number | null;
 }>;
 export type TaskListFilter = Readonly<{
@@ -211,6 +213,11 @@ function taskView(row: Record<string, unknown>, snapshot: TaskSnapshot, model: s
     created_at: unix(created),
     updated_at: unix(updated),
     completed_at: row.completed_at ? unix(row.completed_at as Date | string) : null,
+    started_at: row.started_at ? unix(row.started_at as Date | string) : null,
+    generation_duration_seconds:
+      row.started_at && row.completed_at
+        ? Math.max(0, (new Date(row.completed_at as Date | string).getTime() - new Date(row.started_at as Date | string).getTime()) / 1000)
+        : null,
     expires_at: row.expires_at ? unix(row.expires_at as Date | string) : null,
   };
 }
@@ -291,6 +298,7 @@ export class TaskService {
           if (record.request_hash !== requestHash) throw new Error("idempotency_conflict");
           if (!record.task_id) throw new Error("idempotency_incomplete");
           const rows = await transaction`SELECT t.*, r.alias AS model,
+            (SELECT min(a.started_at) FROM attempts a WHERE a.task_id=t.id) AS started_at,
             ARRAY(SELECT tf.file_id FROM task_files tf WHERE tf.task_id=t.id AND tf.direction='output' ORDER BY tf.ordinal) AS output_file_ids
             FROM tasks t JOIN model_releases r ON r.id=t.model_release_id WHERE t.id=${String(record.task_id)}`;
           const row = rows[0] as Record<string, unknown> | undefined;
@@ -300,11 +308,12 @@ export class TaskService {
       }
 
       const model = String(input.model);
-      const releases =
-        await transaction`SELECT id, alias, manifest FROM model_releases WHERE (alias=${model} OR id=${model}) AND accept_new_tasks=true ORDER BY created_at DESC LIMIT 1`;
+      const releases = await transaction`SELECT id, alias, manifest, runtime_capabilities FROM model_releases
+            WHERE (alias=${model} OR id=${model}) AND accept_new_tasks=true AND capabilities_status='verified'
+            ORDER BY created_at DESC LIMIT 1`;
       const release = releases[0] as Record<string, unknown> | undefined;
       if (!release) throw new Error("model_not_found");
-      const manifest = release.manifest as {
+      const manifest = (release.runtime_capabilities ?? release.manifest) as {
         modalities?: string[];
         operations?: string[];
         capabilities?: {
@@ -491,6 +500,7 @@ export class TaskService {
 
   async get(context: TaskServiceContext, taskId: string): Promise<CreatedTask | undefined> {
     const rows = await this.sql`SELECT t.*, r.alias AS model,
+      (SELECT min(a.started_at) FROM attempts a WHERE a.task_id=t.id) AS started_at,
       ARRAY(SELECT tf.file_id FROM task_files tf WHERE tf.task_id=t.id AND tf.direction='output' ORDER BY tf.ordinal) AS output_file_ids
       FROM tasks t JOIN model_releases r ON r.id=t.model_release_id
       WHERE t.id=${taskId} AND t.project_id=${context.projectId}`;
@@ -525,6 +535,7 @@ export class TaskService {
     const position = filter.after ? this.decodeCursor(filter.after, filterHash) : undefined;
     const statuses = filter.statuses ?? [];
     const rows = await this.sql`SELECT t.*, r.alias AS model,
+      (SELECT min(a.started_at) FROM attempts a WHERE a.task_id=t.id) AS started_at,
       ARRAY(SELECT tf.file_id FROM task_files tf WHERE tf.task_id=t.id AND tf.direction='output' ORDER BY tf.ordinal) AS output_file_ids
       FROM tasks t JOIN model_releases r ON r.id=t.model_release_id
       WHERE t.project_id=${context.projectId}
@@ -560,6 +571,7 @@ export class TaskService {
   async cancel(context: TaskServiceContext, taskId: string, traceId?: string): Promise<CreatedTask | undefined> {
     const result = await this.sql.begin(async (transaction) => {
       const rows = await transaction`SELECT t.*, r.alias AS model,
+        (SELECT min(a.started_at) FROM attempts a WHERE a.task_id=t.id) AS started_at,
         ARRAY(SELECT tf.file_id FROM task_files tf WHERE tf.task_id=t.id AND tf.direction='output' ORDER BY tf.ordinal) AS output_file_ids
         FROM tasks t JOIN model_releases r ON r.id=t.model_release_id
         WHERE t.id=${taskId} AND t.project_id=${context.projectId} FOR UPDATE OF t`;
@@ -601,15 +613,15 @@ export class TaskService {
     _context: TaskServiceContext,
     type?: "video" | "image",
   ): Promise<{ object: "list"; data: PublicModel[]; has_more: false; next_cursor: null }> {
-    const rows = await this.sql`SELECT id, alias, maturity, manifest, created_at
+    const rows = await this.sql`SELECT id, alias, maturity, manifest, runtime_capabilities, created_at
       FROM model_releases
-      WHERE accept_new_tasks=true
+      WHERE accept_new_tasks=true AND capabilities_status='verified'
       ORDER BY alias ASC, created_at DESC, id DESC`;
     const seen = new Set<string>();
     const data: PublicModel[] = [];
     for (const row of rows as Array<Record<string, unknown>>) {
       const alias = String(row.alias);
-      const manifest = row.manifest as {
+      const manifest = (row.runtime_capabilities ?? row.manifest) as {
         modalities?: string[];
         operations?: string[];
         capabilities?: Record<string, unknown>;

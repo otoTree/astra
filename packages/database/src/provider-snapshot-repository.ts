@@ -3,15 +3,46 @@ import type postgres from "postgres";
 
 type SqlClient = ReturnType<typeof postgres>;
 
+type SnapshotObject = ProviderObservationBundleInput["pages"][number]["objects"][number];
+
+/**
+ * Convert terminal Provider observations into a local Replica state. A
+ * Deployment can briefly report Running while its replacement nodes are still
+ * pending, so non-terminal observations deliberately leave the Replica in its
+ * current state until Worker registration proves readiness.
+ */
+export const terminalReplicaState = (
+  deployment: SnapshotObject,
+  nodes: readonly SnapshotObject[],
+): "failed" | "terminated" | undefined => {
+  if (deployment.state === "Failed") return "failed";
+  if (deployment.state === "End") return "terminated";
+  if (nodes.length === 0) return undefined;
+  const states = nodes.map((node) => node.state);
+  if (
+    states.some((state) => state === "Failed") &&
+    states.every((state) => state !== "Pending" && state !== "Running" && state !== "Succeeded")
+  ) {
+    return "failed";
+  }
+  if (states.every((state) => state === "End")) return "terminated";
+  return undefined;
+};
+
 export type ProviderObservationBundleInput = Readonly<{
   provider: string;
   contractVersion: string;
   observedAt: Date;
   resources: Readonly<{
-    regions: readonly Readonly<{ id: string; healthy: boolean; allowed: boolean }>[];
+    regions: readonly Readonly<{
+      id: string;
+      healthy: boolean;
+      allowed: boolean;
+    }>[];
     offers: readonly Readonly<{
       region: string;
       gpuSku: string;
+      gpuCount?: number;
       gpuMemoryBytes: number;
       availableReplicas: number;
       pricePerGpuHourMinor: number;
@@ -34,6 +65,13 @@ export type ProviderObservationBundleInput = Readonly<{
       imageReference?: string;
       observedAt: Date;
       attributes: Readonly<Record<string, string | number | boolean | null>>;
+      endpoints?: readonly Readonly<{
+        scheme: "http" | "https";
+        host: string;
+        port: number;
+        baseUrl: string;
+        source: "provider_remote_port" | "manual" | "discovered";
+      }>[];
     }>[];
   }>[];
 }>;
@@ -147,15 +185,16 @@ export class ProviderSnapshotRepository {
           WHERE provider=${bundle.provider} AND snapshot_version IS DISTINCT FROM ${snapshotVersion}`;
         for (const offer of bundle.resources.offers) {
           const regionId = providerRegionId(bundle.provider, offer.region);
-          const inventoryId = `inventory:${bundle.provider}:${offer.region}:${offer.gpuSku}`;
+          const gpuCount = offer.gpuCount ?? 1;
+          const inventoryId = `inventory:${bundle.provider}:${offer.region}:${offer.gpuSku}:${gpuCount}`;
           await transaction`INSERT INTO provider_inventory (
-              id, provider, region_id, gpu_sku, gpu_memory_bytes, available_replicas,
+              id, provider, region_id, gpu_sku, gpu_count, gpu_memory_bytes, available_replicas,
               price_per_gpu_hour_minor, currency, snapshot_version, observed_at, created_at
             ) VALUES (
-              ${inventoryId}, ${bundle.provider}, ${regionId}, ${offer.gpuSku}, ${offer.gpuMemoryBytes},
+              ${inventoryId}, ${bundle.provider}, ${regionId}, ${offer.gpuSku}, ${gpuCount}, ${offer.gpuMemoryBytes},
               ${offer.availableReplicas}, ${offer.pricePerGpuHourMinor}, ${offer.currency}, ${snapshotVersion},
               ${offer.observedAt.toISOString()}, ${this.now().toISOString()}
-            ) ON CONFLICT (provider, region_id, gpu_sku) DO UPDATE SET
+            ) ON CONFLICT (provider, region_id, gpu_sku, gpu_count) DO UPDATE SET
               gpu_memory_bytes=EXCLUDED.gpu_memory_bytes,
               available_replicas=EXCLUDED.available_replicas,
               price_per_gpu_hour_minor=EXCLUDED.price_per_gpu_hour_minor,
@@ -165,6 +204,92 @@ export class ProviderSnapshotRepository {
         }
         await transaction`DELETE FROM provider_inventory
           WHERE provider=${bundle.provider} AND snapshot_version<>${snapshotVersion}`;
+
+        // Reconcile terminal Provider resources in the same transaction as the
+        // snapshot so a rollout cannot remain validating after its Deployment
+        // has already failed or ended remotely.
+        const deployments = allObjects.filter((object) => object.kind === "deployment");
+        for (const deployment of deployments) {
+          if (deployment.endpoints?.length) {
+            const boundReplicas = await transaction`SELECT id, observed_state, desired_state FROM replicas
+              WHERE provider=${bundle.provider} AND provider_resource_id=${deployment.providerId}`;
+            for (const replica of boundReplicas) {
+              if (String(replica.observed_state) === "terminated" || String(replica.desired_state) === "terminated")
+                continue;
+              for (const endpoint of deployment.endpoints) {
+                const known = await transaction`SELECT id FROM worker_endpoints
+                  WHERE replica_id=${String(replica.id)} AND base_url=${endpoint.baseUrl} AND status<>'expired'
+                  ORDER BY generation DESC LIMIT 1`;
+                if (known[0]) continue;
+                const latest = await transaction`SELECT COALESCE(max(generation), 0)::int AS generation
+                  FROM worker_endpoints WHERE replica_id=${String(replica.id)}`;
+                const generation = Number(latest[0]?.generation ?? 0) + 1;
+                await transaction`INSERT INTO worker_endpoints (
+                  id, replica_id, provider_resource_id, scheme, host, port, base_url, source, status,
+                  generation, consecutive_failures, created_at, updated_at
+                ) VALUES (
+                  ${this.createId("endpoint")}, ${String(replica.id)}, ${deployment.providerId}, ${endpoint.scheme},
+                  ${endpoint.host}, ${endpoint.port}, ${endpoint.baseUrl}, ${endpoint.source}, 'active', ${generation}, 0,
+                  ${this.now().toISOString()}, ${this.now().toISOString()}
+                )`;
+              }
+            }
+          }
+          const nodes = allObjects.filter(
+            (object) =>
+              object.kind === "node" && String(object.attributes.parent_task_id ?? "") === deployment.providerId,
+          );
+          const observedState = terminalReplicaState(deployment, nodes);
+          if (!observedState) continue;
+          const replicas = await transaction`UPDATE replicas SET
+              observed_state=${observedState},
+              desired_state=CASE WHEN ${observedState}='terminated' THEN 'terminated' ELSE desired_state END,
+              rollout_reserved=CASE WHEN ${observedState}='terminated' THEN false ELSE rollout_reserved END,
+              last_observed_at=${deployment.observedAt.toISOString()},
+              version=version+1, updated_at=${this.now().toISOString()}
+            WHERE provider=${bundle.provider} AND provider_resource_id=${deployment.providerId}
+              AND observed_state<>${observedState} AND observed_state<>'terminated'
+            RETURNING id, version, pool_id`;
+          for (const replica of replicas) {
+            await transaction`INSERT INTO outbox_events (
+                id, aggregate_type, aggregate_id, aggregate_version, event_type, payload, trace_id, created_at
+              ) VALUES (
+                ${this.createId("event")}, 'replica', ${String(replica.id)}, ${Number(replica.version)},
+                ${`replica.${observedState}.v1`},
+                ${JSON.stringify({
+                  replica_id: String(replica.id),
+                  provider: bundle.provider,
+                  provider_resource_id: deployment.providerId,
+                  observed_state: observedState,
+                  pool_id: String(replica.pool_id),
+                })},
+                ${`replica:${String(replica.id)}`}, ${this.now().toISOString()}
+              )`;
+            if (observedState === "terminated") {
+              await transaction`UPDATE worker_endpoints SET status='expired', expires_at=COALESCE(expires_at, ${this.now().toISOString()}),
+                updated_at=${this.now().toISOString()}
+                WHERE replica_id=${String(replica.id)} AND status NOT IN ('expired','draining')`;
+              const workers =
+                await transaction`UPDATE workers SET status='offline', desired_state='terminate', updated_at=${this.now().toISOString()}
+                WHERE replica_id=${String(replica.id)} AND status<>'offline'
+                RETURNING id, replica_id`;
+              for (const worker of workers) {
+                await transaction`INSERT INTO outbox_events (
+                    id, aggregate_type, aggregate_id, aggregate_version, event_type, payload, trace_id, created_at
+                  ) VALUES (
+                    ${this.createId("event")}, 'worker', ${String(worker.id)}, ${Number(replica.version)},
+                    'worker.offline.v1',
+                    ${JSON.stringify({
+                      worker_id: String(worker.id),
+                      replica_id: String(worker.replica_id),
+                      reason: "provider_resource_terminated",
+                    })},
+                    ${`worker:${String(worker.id)}`}, ${this.now().toISOString()}
+                  )`;
+              }
+            }
+          }
+        }
       }
 
       await transaction`INSERT INTO provider_snapshot_state (
@@ -227,13 +352,18 @@ export class ProviderSnapshotRepository {
     const expiresAt = row.expires_at ? new Date(row.expires_at as Date | string) : undefined;
     const usable = expiresAt !== undefined && expiresAt > timestamp;
     const storedStatus = String(row.status) as "fresh" | "stale" | "quarantined" | "failed";
+    const status =
+      storedStatus === "quarantined" || storedStatus === "failed" ? storedStatus : usable ? storedStatus : "stale";
     return {
       provider: String(row.provider),
       latestAttemptRunId: String(row.latest_attempt_run_id),
       ...(row.latest_published_run_id ? { latestPublishedRunId: String(row.latest_published_run_id) } : {}),
-      status: usable ? storedStatus : "stale",
+      status,
       ...(observedAt
-        ? { observedAt, ageSeconds: Math.max(0, (timestamp.getTime() - observedAt.getTime()) / 1000) }
+        ? {
+            observedAt,
+            ageSeconds: Math.max(0, (timestamp.getTime() - observedAt.getTime()) / 1000),
+          }
         : {}),
       ...(expiresAt ? { expiresAt } : {}),
       usable,

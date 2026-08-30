@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { createDatabase, ProviderSnapshotRepository, type ProviderObservationBundleInput } from "./index.ts";
+import {
+  createDatabase,
+  ProviderSnapshotRepository,
+  terminalReplicaState,
+  type ProviderObservationBundleInput,
+} from "./index.ts";
 
 const databaseUrl = process.env.ASTRA_TEST_DATABASE_URL;
 const database = databaseUrl ? createDatabase(databaseUrl) : undefined;
@@ -8,7 +13,41 @@ const integration = database ? test : test.skip;
 
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex");
 
+const snapshotObject = (
+  kind: string,
+  providerId: string,
+  state: string,
+  attributes: Readonly<Record<string, string | number | boolean | null>> = {},
+): ProviderObservationBundleInput["pages"][number]["objects"][number] => ({
+  kind,
+  providerId,
+  state,
+  observedAt: new Date("2026-08-22T01:00:00.000Z"),
+  attributes,
+});
+
 describe("Provider snapshot repository", () => {
+  test("maps only terminal Provider observations", () => {
+    const deployment = snapshotObject("deployment", "task-1", "Running");
+    expect(terminalReplicaState(snapshotObject("deployment", "task-1", "Failed"), [])).toBe("failed");
+    expect(terminalReplicaState(snapshotObject("deployment", "task-1", "End"), [])).toBe("terminated");
+    expect(
+      terminalReplicaState(deployment, [
+        snapshotObject("node", "node-1", "Failed", { parent_task_id: "task-1" }),
+        snapshotObject("node", "node-2", "End", { parent_task_id: "task-1" }),
+      ]),
+    ).toBe("failed");
+    expect(
+      terminalReplicaState(deployment, [
+        snapshotObject("node", "node-1", "Failed", { parent_task_id: "task-1" }),
+        snapshotObject("node", "node-2", "Pending", { parent_task_id: "task-1" }),
+      ]),
+    ).toBeUndefined();
+    expect(
+      terminalReplicaState(deployment, [snapshotObject("node", "node-1", "End", { parent_task_id: "task-1" })]),
+    ).toBe("terminated");
+  });
+
   integration("publishes atomically, quarantines drift and suppresses stale inventory", async () => {
     if (!database) return;
     let timestamp = new Date("2026-08-22T01:00:00.000Z");
@@ -93,7 +132,7 @@ describe("Provider snapshot repository", () => {
 
     timestamp = new Date(timestamp.getTime() + 301_000);
     const stale = await repository.freshness(provider);
-    expect(stale.status).toBe("stale");
+    expect(stale.status).toBe("failed");
     expect(stale.usable).toBe(false);
   });
 });

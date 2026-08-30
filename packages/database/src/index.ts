@@ -19,6 +19,7 @@ export * from "./retry-policy.ts";
 export * from "./capacity-plan-repository.ts";
 export * from "./provider-credential-repository.ts";
 export * from "./provider-sync-request-repository.ts";
+export * from "./direct-dispatch-repository.ts";
 
 export function createDatabase(databaseUrl: string) {
   const client = postgres(databaseUrl, { prepare: false });
