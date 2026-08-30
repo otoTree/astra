@@ -29,6 +29,12 @@ import {
 } from "./index.ts";
 
 describe("contracts", () => {
+  test("accepts the shared 4 through 15 second request range", () => {
+    expect(videoGenerationSchema.parse({ model: "h3", prompt: "x", aspect_ratio: "16:9", resolution: "0.4mp", duration: 5 })).toMatchObject({ duration: 5 });
+    expect(videoGenerationSchema.parse({ model: "h3", prompt: "x", aspect_ratio: "16:9", resolution: "0.4mp", duration: 15 })).toMatchObject({ duration: 15 });
+    expect(videoGenerationSchema.parse({ model: "h3", prompt: "x", aspect_ratio: "16:9", resolution: "0.4mp", duration: 4 })).toMatchObject({ duration: 4 });
+    expect(() => videoGenerationApiSchema.parse({ model: "h3", prompt: "x", aspect_ratio: "16:9", resolution: "0.4mp", duration: 16 })).toThrow();
+  });
   test("validates versioned model lifecycle mutations", () => {
     expect(
       modelUpdateSchema.parse({

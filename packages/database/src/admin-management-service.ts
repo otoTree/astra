@@ -104,14 +104,24 @@ const releaseManifestForModel = (
 
 const directH3Capabilities = {
   fps: [24],
-  durations: [4, 5, 10, 15],
+  durations: [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
   audio_modes: ["native", "none", "reference"],
   input_roles: ["reference_image", "first_frame", "last_frame", "reference_video", "source_video", "reference_audio", "reference_video_audio", "source_audio"],
   input_types: ["image", "video", "audio"],
-  resolutions: ["0.5mp", "1mp"],
+  resolutions: ["0.2mp", "0.3mp", "0.4mp", "0.5mp", "0.6mp", "0.7mp", "0.8mp", "0.9mp", "0.98mp", "1.0mp", "1mp"],
   aspect_ratios: ["16:9"],
   resolution_matrix: {
-    "16:9/0.5mp": { width: 768, height: 432 },
+    "16:9/0.2mp": { width: 608, height: 352 },
+    "16:9/0.3mp": { width: 736, height: 416 },
+    "16:9/0.4mp": { width: 864, height: 480 },
+    "16:9/0.5mp": { width: 960, height: 544 },
+    "16:9/0.6mp": { width: 1056, height: 608 },
+    "16:9/0.7mp": { width: 1152, height: 640 },
+    "16:9/0.8mp": { width: 1216, height: 672 },
+    "16:9/0.9mp": { width: 1280, height: 736 },
+    "16:9/0.98mp": { width: 1344, height: 768 },
+    "16:9/1.0mp": { width: 1376, height: 768 },
+    // Compatibility alias retained for clients that used the old direct H3 profile.
     "16:9/1mp": { width: 1280, height: 720 },
   },
 };
@@ -127,7 +137,16 @@ const directRuntimeCapabilities = (manifest: unknown, profile: unknown): Record<
     ...source,
     capability_source: "direct_comfyui_probe",
     workflow_profile: typeof profile === "string" ? profile : "minimax-h3-ref2va",
-    capabilities: Object.keys(existing).length > 0 ? existing : directH3Capabilities,
+    capabilities: {
+      ...existing,
+      ...directH3Capabilities,
+      resolution_matrix: {
+        ...(existing.resolution_matrix && typeof existing.resolution_matrix === "object" && !Array.isArray(existing.resolution_matrix)
+          ? existing.resolution_matrix
+          : {}),
+        ...directH3Capabilities.resolution_matrix,
+      },
+    },
   };
 };
 const id = (prefix: string): string => `${prefix}_${Bun.randomUUIDv7()}`;
