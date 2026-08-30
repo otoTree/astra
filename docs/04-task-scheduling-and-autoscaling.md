@@ -15,22 +15,33 @@
 
 ## 2. 调度实体
 
-### 2.1 Model Pool
+### 2.1 GPU Pool
 
-Model Pool 的身份由以下不可变字段组成：
+GPU Pool 是独立的算力资源分区，不属于任何 Model，也不在创建时绑定 Model Release。Pool 的身份由以下字段组成：
 
-- Model Release ID。
 - Provider 类型。
-- 一个或多个可调度 GPU 目标；每个目标由 GPU 类型和 Provider 区域组成。管理台以 GPU 类型为主维度展示总库存和区域分布，
-  Pool 可以选择最多 64 个目标组成混合 GPU 池。
+- 一个或多个可调度 GPU 目标；每个目标由 GPU 类型、整机卡数和 Provider 区域组成。Pool 可以把不同 GPU 类型、单卡目标和多卡整机目标组合在一起。
 - 执行模式：`deployment | batch`。
-- Worker Contract 主版本。
+- 容量、预算、区域、重试和放置策略版本。
 
-一个 Model Release 可以有多个 Pool，例如 4090 在线池、H20 在线池和 4090 批量池。Autoscaler 以 Pool 为单位计算容量；Placement Policy 决定新增副本落在哪个区域。
-混合 GPU Pool 中的每个 Replica 仍固定到一种具体 GPU 和一个具体区域；扩容时从 Pool 的目标集合中选择一个满足 Release
-硬件声明、库存、价格和区域策略的目标，不能让单个 Replica 同时占用多个 GPU 类型。
+一个 GPU Pool 在稳定运行时只能部署一个镜像/Release。多模型场景通过建立多个相互隔离的 Pool 实现；发布时才为目标
+Release 选择一个已划分且满足硬约束的 Pool。候选 Pool 可以当前为空，也可以已经运行任意 Model 的 Release；“可选”不等于“空闲”，占用池必须通过 Rollout 排空并替换当前镜像。Pool 后续可以在排空旧镜像后重新分配给另一个 Release，历史绑定和成本记录必须保留。
 
-### 2.1.1 Worker 槽位与真实容量
+Rollout 期间允许旧 Replica 短暂处于 `draining`，但它只服务已固定到旧 Release 的存量 Task；Pool 的调度目标只有一个，新的 Task
+只能进入 target Release。这样既保持单镜像隔离，又能在不抢占运行任务的前提下迁移 Pool。
+
+混合 GPU Pool 中的每个 Replica 仍固定到一种具体 GPU、一个整机卡数和一个具体区域；扩容时从 Pool 的目标集合中选择一个满足当前绑定
+Release 硬件声明、库存、价格和区域策略的目标，不能让单个 Replica 同时占用多个 GPU 类型。
+
+### 2.1.1 Pool 当前部署绑定
+
+Pool 的基础记录只描述算力和策略；当前部署单独记录为 `{pool_id, release_id, image_digest, rollout_id, version}`。一个 Pool 同时只能有一个 `target` 绑定，
+但该绑定可以在 Rollout 完成后被下一个 Release 替换。Release 可以绑定多个 Pool，多个 Pool 的 Rollout 互不共享 Step、Replica 或失败状态。
+
+部署绑定只决定 Replica 使用哪个 target 镜像，不固定 Replica 数量。Rollout 完成后，Scheduler/Capacity Planner
+继续按本节策略计算 `desired_replicas`；Pool 可以在 `min_ready_replicas` 与 `max_replicas` 之间冷热变化，甚至在显式允许冷启动的批量池降到 0。所有后续扩容都使用当前 target digest，所有缩容都必须走 `draining`，不能终止运行中的 Attempt。
+
+### 2.1.2 Worker 槽位与真实容量
 
 Replica 的容量不是“机器在线”这一布尔值，而是经过 Release 验证的执行槽位：
 
@@ -41,7 +52,7 @@ pool_free_slots  = sum(free_slots of dispatchable replicas)
 effective_slots  = sum(max_concurrency of healthy replicas)
 ```
 
-`max_concurrency` 只能来自真实基准和 Release Manifest，不能因为 GPU 显存还有余量就临时提高。H3 第一版 `max_concurrency=1`，所以一台正在运行一个 30 分钟任务的 Worker 没有可分配槽位；第二个任务只能留在队列或等待新增 Replica。
+`max_concurrency` 只能来自当前绑定 Release 的真实基准和能力合同，不能因为 GPU 显存还有余量就临时提高。H3 第一版 `max_concurrency=1`，所以一台正在运行一个 30 分钟任务的 Worker 没有可分配槽位；第二个任务只能留在队列或等待新增 Replica。
 
 调度器可以有一个短期 `reserved_slot` 用于避免多个 Scheduler 同时选择同一槽位，但 reservation 不是吞吐，也不是任务已开始：
 
@@ -154,6 +165,10 @@ RETURNING *;
 
 `batch_min_share` 是启动份额，不会中断已运行的在线任务。若 Pool 只有一个槽位且在线持续占用，批量保证只能在该槽位释放后生效。
 
+GPU Pool 的供给目标以 `provider + region + gpu_sku + gpu_count` 唯一确定。容量计划只能选择池内声明的精确整机
+规格，创建 Replica 和 Worker 注册必须沿用相同卡数。供应商返回的 `available_replicas` 是这种整机还能创建多少台，
+不是 GPU 卡总数；同一物理供给的 1/2/4/8 卡视图不能相加。
+
 ### 4.2 加权公平排队
 
 变长生成任务不能只按数量公平。每个任务使用预计 GPU 秒作为成本：
@@ -196,7 +211,7 @@ estimate_t = alpha * observed_t + (1 - alpha) * estimate_(t-1)
 
 视频输出时长不是服务时间。一个 15 秒视频可能需要 30 分钟 GPU 时间，也可能只需数分钟；容量计算使用实际 `service_time`（加载后的推理、编码和必要后处理占用），而不是 `duration=15`。
 
-对一个 Model Pool：
+对一个 GPU Pool：
 
 ```text
 S      = P75 service_time_seconds per task
@@ -237,7 +252,7 @@ util   = lambda / mu
 | `provisioning_p90_seconds` | 建机、拉镜像和加载模型 P90 |
 | `hourly_budget_minor` / `daily_budget_minor` | 硬预算上限 |
 | `allowed_regions` | 允许区域；全区域调度仍需明确列表 |
-| `allowed_providers` | 可选供应商白名单；未声明时沿用 Model Pool 的供应商，跨 Provider 必须显式配置 |
+| `allowed_providers` | 可选供应商白名单；未声明时沿用 GPU Pool 的供应商，跨 Provider 必须显式配置 |
 | `placement_weights` | 成本、完工、失败、冷启和传输权重；调度器按归一化权重评分，全部为 0 时使用稳定排序 |
 
 管理台可以提供模板，但数据库中不存在继承的隐式生产默认值。策略缺项时 Pool 状态为 `configuration_required`。
@@ -303,7 +318,7 @@ desired     = applyStepAndCooldown(current_desired, budgeted)
 1. 预算不足以维持 `min_replicas` 时不自动违反最小容量；Pool 进入 `budget_violation` 并告警，等待运维决策。
 2. 新增容量受 `scale_up_step` 限制，但预测将严重超出排队目标时可使用显式 `emergency_scale_up_step`。
 3. 扩容冷却不阻止更严重的库存故障转移。
-4. `desired` 生成不可变 Capacity Plan；Provider Controller 执行后更新 observed capacity。
+4. `desired` 生成不可变 Capacity Plan；Provider Controller 执行后更新 observed capacity。Rollout 期间暂停普通缩容，保留发布所需的临时重叠容量；Rollout 完成、暂停或回滚收敛后恢复同一套冷热扩容算法。
 
 ## 6.5 成本与收益平衡
 
@@ -443,7 +458,7 @@ safe_to_remove if:
 5. 如果观察期内队列、预测到达率或 SLO 恢复，取消 drain，不删除机器。
 6. 单轮最多释放 `max_scale_down_step`，下一轮必须重新计算收益和风险。
 
-推荐迟滞：扩容触发线为目标利用率 0.8，缩容观察线为 0.45-0.55，并要求连续多个观察窗口；具体值由 Model Pool 配置。这样 4 秒短视频突发不会因为一小段空闲立即缩容，15 秒长视频也不会因为一个任务完成就误判容量过剩。
+推荐迟滞：扩容触发线为目标利用率 0.8，缩容观察线为 0.45-0.55，并要求连续多个观察窗口；具体值由 GPU Pool 配置。这样 4 秒短视频突发不会因为一小段空闲立即缩容，15 秒长视频也不会因为一个任务完成就误判容量过剩。
 
 缩容决策必须在管理台展示：释放的 GPU 成本、未来窗口预测槽位、缩容后 P95 排队、热池剩余、风险余量和净节省。运维可以选择自动、保护或手动容量模式，但手动模式仍不能删除运行中或有效租约的 Replica。
 
@@ -470,7 +485,7 @@ safe_to_remove if:
 
 ## 6.8 控制面可配置的容量策略
 
-上述公式不把 4-15 秒视频写死为一个平均值。每个 Model Pool 在控制面维护一份可版本化的 `capacity_policy`，按以下维度建立服务时间桶：
+上述公式不把 4-15 秒视频写死为一个平均值。每个 GPU Pool 在控制面维护一份可版本化的 `capacity_policy`，按以下维度建立服务时间桶：
 
 ```text
 (model_release, workflow_profile, gpu_class,
@@ -689,7 +704,7 @@ Batch Job 使用相同 Model Release、Worker Agent 和 Model App。供应商 Jo
 - Rollout 期间暂停目标 Pool 的普通缩容，避免 Autoscaler 与逐机替换同时删除 Replica。
 - Autoscaler 仍可扩容，但新副本一律使用目标 Release digest；旧 digest 只保留完成已固定旧 Release 的 Task 所需容量。
 - 共绩 Provider Adapter 先申请临时预热实例并完成 readiness、capabilities 和 smoke 校验；预热未通过前不接收公共 Task。
-- 控制面切换 `accept_new_tasks` 后，旧 digest 不再接收新建 Task；发布前已创建但尚未领取 Attempt 的旧 Task 仍可由旧 Worker 排空。旧队列清零后再关闭 `accept_existing_tasks` 并下发 `drain`。
+- Rollout 创建事务立即切换 `accept_new_tasks=false`，旧 digest 不再接收新建 Task；发布前已创建但尚未领取 Attempt 的旧 Task 仍可由旧 Worker 排空。目标 digest ready 后再切换 Pool deployment/routing，旧队列清零后关闭 `accept_existing_tasks` 并下发 `drain`。
 - 旧 Worker 槽位归零后通过 Worker Contract 回报 `drained`，控制面确认租约归零，再通知 Provider Controller 回收机器。
 - `max_surge` 形成的临时副本不计入正常 `max_replicas`，但必须计入独立 Rollout 预算和供应商库存；预算不允许时 Rollout 不启动。
 - 混合版本期间 Scheduler 只将 Task 分配给完全匹配其 `model_release` 的 Replica，禁止跨版本复用。

@@ -1,8 +1,10 @@
 # 模型发布与实施路线
 
+> 发布流程的操作编排以 [21-linear-model-release-process.md](./21-linear-model-release-process.md) 为准。发布入口只需要镜像地址和环境变量；平台不读取镜像内业务 Manifest、label、annotation 或工作流元数据。本文保留 Release 记录的数据约束、质量门、容量策略和阶段路线的详细约束；新流程将预热、灰度、Alias 切换和排空收敛在一个 Rollout 内，不新增数据库状态。
+
 ## 1. 发布对象
 
-Model Release 是不可变、可复现的推理单元，不等于一个可变模型名称。Release Manifest 至少固定：
+Model Release 是不可变、可复现的推理单元，不等于一个可变模型名称。下方的 Release Manifest 仅表示平台数据库中的逻辑记录，用于审计和回滚；它不是镜像内 Manifest，也不是运维发布时需要填写或读取的输入。发布入口只收集镜像地址和环境变量。
 
 ```json
 {
@@ -46,7 +48,7 @@ Model Release 是不可变、可复现的推理单元，不等于一个可变模
 
 `source_endpoint` 只记录 Weight Import Job 实际使用的传输入口，不能作为权重身份或运行时下载地址。镜像下载、官方回退、哈希和许可证核验规则见 [14-huggingface-mirror-and-weight-supply-chain.md](./14-huggingface-mirror-and-weight-supply-chain.md)。
 
-运维人员不需要手工填写上述 Manifest。后台以模型和模型镜像地址为发布入口；平台从 OCI annotation `io.astra.release-manifest.v1` 读取 Manifest，从 `io.astra.workflow-sha256` 读取工作流哈希，并用探测 Replica 的 `/v1/capabilities` 交叉验证。镜像内可以同时保留 `/opt/astra/release-manifest.json` 供模型团队和探测 Replica 核对，但管理 API 不接收人工粘贴的 JSON。镜像不包含有效 Manifest、工作流哈希缺失或能力不一致时拒绝发布。
+运维人员只需提供镜像地址和该镜像所需环境变量；创建模型时可以同时登记首个镜像，平台在同一事务中创建首个 Release，发布页只负责选择 GPU Pool 和执行上线。平台只将镜像地址解析为固定 OCI digest，不读取镜像内业务 Manifest、annotation、label 或工作流元数据。启动探测 Replica 后，仅通过 `/health/ready`、Worker Contract 和 `/v1/capabilities` 校验实例是否能接入；校验失败时拒绝上线。
 
 容器 tag 可以作为运维输入，但不能成为最终发布身份。平台在创建 Release 时将它解析为 OCI digest 并冻结；Git branch、在线 URL、网盘路径或 ComfyUI 当前画布都不能成为生产身份。
 
@@ -65,10 +67,12 @@ Model Release 是不可变、可复现的推理单元，不等于一个可变模
 - 可选的模型环境变量；界面使用每行一个 `KEY=VALUE` 的文本编辑器，不暴露 JSON。`WORKER_*` 和 `MODEL_APP_RELEASE` 由平台注入，Token、密码和密钥必须使用平台凭证管理，不能写入 Release 环境变量。
 - 发布原因。
 
-镜像解析并批准后，发布人员选择目标 Model Pool。Pool 可以由多个 GPU 类型和区域目标组成；每个 Replica 在实际扩容时固定到其中一个具体目标。
+镜像解析并批准后，发布人员为 Release 从已划分的 GPU Pool 中选择一个或多个部署目标。GPU Pool 不绑定 Model，只提供隔离的 GPU 资源；稳定运行时一个 Pool 只能部署一个镜像。候选 Pool 可以已经运行任意其他镜像，发布会通过逐机 Rollout 替换其当前镜像。Pool 可以由多个 GPU 类型、单卡或多卡整机目标组成；每个目标由
+`provider + region + gpu_sku + gpu_count` 唯一确定，每个 Replica 在实际扩容时固定到其中一个具体整机规格。
+每个选中的 Pool 生成独立的逐机 Rollout；同一 Release 可以同时发布到多个 Pool，但一个 Pool 内不同时运行多个镜像。预览必须展示当前旧镜像的剩余任务、容量和排空影响；后续重新规划时，先结束该 Pool 的旧镜像排空，再选择新的 Release。
 滚动参数使用普通输入控件，界面预填 `max_surge=1`、`max_unavailable=0`；低频的超时、失败率和回滚保留参数放在高级设置中，不要求编辑策略 JSON。
 
-Registry 凭证从平台已配置凭证中选择，不在发布表单输入明文密码。提交后后台展示 source image、resolved digest、镜像签名、Manifest 摘要、目标机器数、预计额外 GPU 成本和回滚 digest。
+Registry 凭证从平台已配置凭证中选择，不在发布表单输入明文密码。提交后后台展示 source image、resolved digest、环境变量名、当前/期望机器数（由容量策略计算）、预计额外 GPU 成本和回滚 digest。
 
 运行时环境变量随 Release 固定，并在创建 Provider operation 时与短期 Worker bootstrap 变量一起加密；Provider operation、Outbox、审计和 API 响应只记录变量名，不记录变量值。环境变量变化会产生新的 Release，不能修改已存在 Release。
 
@@ -89,21 +93,16 @@ Registry 凭证从平台已配置凭证中选择，不在发布表单输入明�
 
 ```mermaid
 flowchart LR
-    Source["运维填写模型镜像地址"] --> Resolve["解析 digest + 读取 Manifest"]
-    Resolve --> Build["签名/SBOM/Schema 校验"]
-    Build --> Contract["探测 Replica + Worker 合同测试"]
-    Contract --> Mechanical["机械与媒体验收"]
-    Mechanical --> Resource["显存/性能/稳定性矩阵"]
-    Resource --> Quality["人工盲审与音画审核"]
-    Quality --> Approve["人工发布批准"]
-    Approve --> Rolling["逐机滚动更换镜像"]
-    Rolling --> Canary["项目/百分比流量观察"]
-    Canary --> Stable["稳定 Alias"]
-    Rolling --> Rollback["暂停/反向滚动"]
-    Canary --> Rollback
+    Register["登记\n镜像地址 + 环境变量"] --> Qualify["验证\n合同/产物/资源/质量并行门"]
+    Qualify --> Rollout["切换\n预热、可选灰度、逐机排空"]
+    Rollout --> Finalize["收尾\nPool target 生效\nAlias 独立管理"]
+    Rollout --> Pause["暂停\n保留任务和证据"]
+    Pause --> Rollout
+    Pause --> Rollback["反向 Rollout\nPool target 恢复 source"]
+    Rollback --> Finalize
 ```
 
-每一步产生签名报告并引用 Release ID。后续修改任何镜像、节点、工作流或权重都会产生新 Release，从构建门重新开始。
+四个阶段均引用同一个 Release ID 和固定 digest。后续修改镜像、运行时环境变量或模型交付物时创建新 Release，从登记阶段重新开始；Qualify 内部检查不再拆成串行发布阶段。
 
 ## 4. 通用发布门
 
@@ -117,7 +116,7 @@ flowchart LR
 
 ### 4.2 Worker 合同
 
-- capabilities 与 Manifest 完全一致。
+- capabilities 与平台 Release 记录声明完全一致。
 - 执行幂等、并发、心跳、超时、取消和失败码通过。
 - 路径逃逸、损坏输入、损坏输出和日志敏感信息测试通过。
 - Agent/Model App 当前与前一兼容 Contract 组合通过。
@@ -185,14 +184,14 @@ Model Alias 支持两种灰度：
 ### 7.1 启动条件
 
 - 镜像地址已解析并固定 digest。
-- 镜像签名、Manifest、Worker Contract 和最小探测通过。
+- 镜像签名、平台 Release 记录、Worker Contract 和最小探测通过。
 - 新 digest 已获得目标环境所需批准；已有批准 Release 可以从后台一键直接进入 Rollout。
 - 目标池、旧 Release、回滚 digest、最大额外 GPU 成本和滚动参数已经生成预览并由运维确认。
 - 当前没有目标池的其他 Rollout，且 Provider 资源快照有效。
 
 ### 7.2 共绩算力预热与版本切换
 
-共绩 Provider Adapter 负责为 Rollout 申请临时预热算力。预热实例属于该 Rollout 的临时容量，不接受公共 Task，直到完成镜像、Manifest、能力和 smoke 校验。预热流程如下：
+共绩 Provider Adapter 默认负责为 Rollout 申请临时预热算力。预热实例属于该 Rollout 的临时容量，不接受公共 Task，直到完成镜像启动、Worker Contract、能力和 smoke 校验。对于明确接受冷启动风险的 Rollout，可在策略中设置 `skip_prewarm=true`，直接创建 Deployment；该模式仍必须完成 Worker readiness、capabilities、smoke 和输出合同校验。预热流程如下：
 
 ```mermaid
 sequenceDiagram
@@ -202,14 +201,14 @@ sequenceDiagram
     participant DB as Control Plane
     participant O as 旧镜像 Worker
 
+    C->>DB: Rollout 创建；old accept_new_tasks=false
     C->>P: 申请预热实例(target digest, region, GPU)
     P-->>C: provider_job/replica_id
     P->>W: 拉取并启动固定 OCI digest
     W->>DB: register + heartbeat
     C->>W: readiness/capability/smoke 校验
     W-->>C: prewarm_ready
-    C->>DB: old accept_new_tasks=false; existing queue remains eligible
-    C->>DB: new digest accepts new Task and Attempt
+    C->>DB: target deployment/routing 指向新 digest；target accepts new Task
     DB->>O: queued_old=0 后 desired_state=drain
     O-->>DB: drained(running=0,reserved=0)
     DB->>P: 回收旧 Replica
@@ -218,10 +217,10 @@ sequenceDiagram
 
 切换规则：
 
-1. 新 digest 的预热实例在校验通过前只能是 `rollout_reserved`，不计入可调度热池。
-2. 新实例通过校验后，控制面原子地设置两类接单门：新 Release `accept_new_tasks=true`，旧 Release `accept_new_tasks=false`。发布切换前已经创建但尚未领取 Attempt 的旧 Task，仍受旧 Release 的 `accept_existing_tasks=true` 保护，可以在旧 Worker 上排空；它们不属于新任务。
+1. 未跳过预热时，新 digest 的预热实例在校验通过前只能是 `rollout_reserved`，不计入可调度热池；跳过预热时，Deployment Replica 直接沿用相同的 `rollout_reserved` 和 Worker 验证门。
+2. Rollout 创建即关闭旧 Release 所有 Replica 的 `accept_new_tasks`，并将它们置为排空准备；发布切换前已经创建但尚未领取 Attempt 的旧 Task，仍受旧 Release 的 `accept_existing_tasks=true` 保护，可以在旧 Worker 上排空；它们不属于新任务。新目标未 ready 前，新 Task 保持 queued/capacity_pending，不回流旧版本。
 3. 已经在旧 Worker 上运行的 Attempt 默认继续执行，Task 在创建时固定的旧 `model_release` 不迁移；只有用户取消或事故策略明确要求时才取消。
-4. 旧 Release 的 queued Task 清零后，控制面将 `accept_existing_tasks` 置为 `false` 并下发 `desired_state=drain`。旧 Worker 继续心跳和提交结果；槽位归零后调用 Worker Contract 的 `drained` 回报，控制面通过 CAS 确认没有有效 Lease，再通知 Provider Controller 删除旧 Replica。
+4. 目标实例通过验证后，控制面将目标 deployment/routing 指向新 Release 并打开 target `accept_new_tasks=true`；旧 Replica 继续保持 `accept_new_tasks=false`。旧 Release 的 queued Task 清零后，控制面将 `accept_existing_tasks` 置为 `false` 并下发 `desired_state=drain`。旧 Worker 继续心跳和提交结果；槽位归零后调用 Worker Contract 的 `drained` 回报，控制面通过 CAS 确认没有有效 Lease，再通知 Provider Controller 删除旧 Replica。
 5. 回收失败不影响任务状态；Replica 标记为 `reclaim_pending`，由 Provider Controller 幂等重试。Rollout 预算必须覆盖预热实例和旧实例的重叠计费。
 
 同一 Pool 如果同时存在多个落后 Release，以上门控和排空按 `release_id` 分开执行；任何仍有固定旧 Task 的 Release 都必须保留满足其排空所需的最小容量，不能因为新 Release 已 ready 就直接删除。
@@ -282,7 +281,7 @@ Provider 支持单 Replica 改镜像时，可以排空后原地更新。供应�
 以下任一条件自动暂停，不继续更换机器：
 
 - 镜像拉取、Agent 注册或 readiness 超时。
-- 实际 digest、Manifest 或 capabilities 不匹配。
+- 实际 digest、平台 Release 记录或 capabilities 不匹配。
 - smoke generation、媒体校验、OOM 或 GPU 健康失败。
 - 新 Release 的失败率、P95 耗时或输出验收超过 Rollout 门槛。
 - `progress_deadline_seconds` 超时、预算或供应商库存不足。
@@ -300,12 +299,12 @@ Batch Job 不做运行中换镜像：已启动 Job 使用旧 digest 完成，新
 - 任务成功率或 P95 耗时相对基线退化。
 - 人工发现严重质量、许可或安全问题。
 
-回滚先把 Alias 新流量恢复到上一稳定 Release，再使用上一稳定 digest 创建反向逐机 Rollout，不删除 Candidate Release：
+回滚先把 Pool deployment/routing 恢复到 source Release，再使用 source 固定 digest 创建反向逐机 Rollout，不删除 Candidate Release；Pool Rollout 不自动修改 Model Alias：
 
-1. 新 Task 立即解析到上一稳定 Release。
+1. 新 Task 只在 Pool deployment/routing 恢复并通过接单门后进入 source Release；已经固定到 target 的 Task 不改写 Release。
 2. Candidate Release 立即设置 `accept_new_tasks=false`，但保持 `accept_existing_tasks=true`。已经创建并固定到 Candidate Release 的 queued Task 不改写 Release，由 Candidate Worker 继续排空；如果事故等级禁止 Candidate 继续执行，运维必须显式批量取消并审计，平台不静默迁移请求。
 3. running Task 默认完成，不抢占；事故级问题可显式取消。
-4. 如果稳定 digest 没有热实例，先通过共绩 Provider Adapter 预热并完成相同的 readiness、capability 和 smoke 校验。
+4. 如果稳定 digest 没有热实例，默认先通过共绩 Provider Adapter 预热并完成相同的 readiness、capability 和 smoke 校验；只有显式设置 `skip_prewarm=true` 且接受冷启动风险时才直接创建实例。
 5. Candidate Replica 逐台进入 draining；收到 `drained` 且租约归零后回收，并按同一容量规则补充稳定 digest。
 6. 保存触发指标、操作者和版本差异。
 

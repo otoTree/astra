@@ -491,7 +491,7 @@ flowchart LR
 
 ## 14. 10Eros 单路线基准
 
-当前只建立一个 Model Alias、一个 Model Pool 和一个质量基线，不引入另一条 H3 工作流做对照或流量分流。
+当前只建立一个 Model Alias、一个 GPU Pool 部署目标和一个质量基线，不引入另一条 H3 工作流做对照或流量分流。
 
 | 维度 | 当前 10Eros 方案 |
 | --- | --- |
@@ -511,7 +511,7 @@ flowchart LR
 
 ## 15. 平台发布与路由建议
 
-10Eros 只建立一个固定 Alias 和 Model Pool，禁止调用方通过 `quality`、`steps`、`scheduler`、`attention` 或 `model_options` 动态切换底模和推理路径：
+10Eros 只建立一个固定 Alias 和 GPU Pool 部署目标，禁止调用方通过 `quality`、`steps`、`scheduler`、`attention` 或 `model_options` 动态切换底模和推理路径：
 
 ```text
 minimax-h3-10eros-ref2va-v3

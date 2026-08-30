@@ -2,7 +2,7 @@
 
 ## 1. 文档目标
 
-本文规定如何把 ComfyUI 工作流或其他推理程序编写为 Astra 的生产级 Model App。Model App 是与 Bun Worker Agent 同 Pod 或同容器组运行的模型进程，通过 localhost HTTP Worker Contract 接受一次执行请求。
+本文规定如何把 ComfyUI 工作流或其他推理程序编写为 Astra 的生产级 Model App。Model App 是与 Bun Worker Agent 同 Pod 或同容器组运行的模型服务，通过 localhost HTTP Worker Contract 接受一次执行请求。一个单镜像 Worker 可以同时包含权重准备器、Model App/ComfyUI 和 Worker Agent，但三者仍按独立阶段运行。
 
 本文以 10Eros-Max V3 / MiniMax H3 Ref2VA 为首个参考实现，但接口、生命周期和文件合同不绑定 Python、ComfyUI 或任何特定模型。图片模型、其他视频模型以及 Python、C++、Rust 等语言的应用均应遵循同一边界。
 
@@ -31,8 +31,9 @@
 
 ```mermaid
 flowchart LR
-    C["Control API"] <-->|"出站 HTTPS"| A["Bun Worker Agent"]
-    A <-->|"127.0.0.1 HTTP"| M["Model App"]
+    C["Worker Control API"] <-->|"出站 HTTPS"| A["Bun Worker Agent"]
+    B["Weight Bootstrap\n下载/挂载 + 校验"] --> M["Model App HTTP"]
+    A <-->|"127.0.0.1 HTTP"| M
     M --> Q["内部推理后端\nComfyUI / PyTorch / TensorRT"]
     A <--> D["/work/tasks/{attempt_id}"]
     A <-->|"短期预签名 URL"| S[("S3")]
@@ -47,6 +48,16 @@ flowchart LR
 - Model App 不访问 S3；所有下载和上传由 Agent 通过短期 URL 完成。
 - Model App 不能自行创建或删除 Provider 实例，也不能绕过 Agent 领取任务。
 - Model App 不应在一个 HTTP 请求中同步等待几十分钟；`POST /v1/inferences` 只接受执行，状态通过查询接口获取。
+
+### 3.1 Worker 组合的职责
+
+| 组件 | 负责 | 不负责 |
+| --- | --- | --- |
+| Weight Bootstrap | 按显式运行变量下载或挂载权重，校验大小和 SHA-256，原子落盘 | 启动任务、调用控制面、运行推理 |
+| Model App / ComfyUI Adapter | 暴露 localhost Model App Contract，把规范化请求转换成固定 ComfyUI 调用，返回执行状态和输出 manifest | 领取任务、下载输入、上传结果、访问 PostgreSQL/Redis/Provider |
+| Worker Agent | 暴露 Worker Control 客户端能力，连接控制面和 localhost Model App，管理租约、输入/输出文件、心跳、取消和 drain | 解释模型业务、修改 ComfyUI workflow、删除 Provider 实例 |
+
+单镜像启动顺序必须是 `Weight Bootstrap -> Model App/ComfyUI -> Worker Agent`。Agent 只能在 `/health/ready=200` 后注册；权重失败、ComfyUI 失败和控制面注册失败分别记录独立错误码。
 
 ## 4. 从 ComfyUI 工作流到 Model App
 
@@ -123,30 +134,36 @@ model-app/
 ```mermaid
 sequenceDiagram
     participant R as Rollout Controller
+    participant S as Worker Supervisor
+    participant B as Weight Bootstrap
     participant A as Model App
     participant Q as ComfyUI/runtime
     participant W as Worker Agent
 
-    R->>A: 启动固定镜像 digest
-    A->>A: 校验 Release/Weight/Workflow manifest
+    R->>S: 启动固定镜像 digest
+    S->>B: 准备权重并校验
+    B-->>S: ready
+    S->>A: 启动 Model App
     A->>Q: 启动内部推理后端
-    A->>Q: 检查节点、权重和 workflow schema
+    A->>Q: 检查节点和 workflow schema
     A->>Q: 加载模型、VAE、Attention backend
     A->>Q: 执行固定 smoke inference
     Q-->>A: 输出和 GPU/媒体指标
     A->>A: 校验 capability、manifest、显存余量
-    A->>W: /v1/capabilities
-    A->>W: /health/ready = 200
+    A-->>S: /health/ready = 200
+    S->>W: 启动 Worker Agent
+    W->>A: /v1/capabilities
 ```
 
 `/health/ready` 返回 200 前必须完成：
 
-1. 镜像、权重、工作流和节点 hash 校验。
-2. 必需节点注册检查；不允许未知或缺失节点 silently fallback。
-3. 模型、CLIP、Video VAE、Audio VAE 加载和显存峰值记录。
-4. SageAttention 的实际 backend、版本和 GPU capability 记录。
-5. Block Cache 参数解析和关闭/开启状态检查。
-6. 固定输入 smoke 的完整媒体解码、尺寸、FPS、时长、音频声道和 manifest 校验。
+1. Weight Bootstrap 已完成本地权重的大小和 SHA-256 校验。
+2. 工作流和节点 hash 校验。
+3. 必需节点注册检查；不允许未知或缺失节点 silently fallback。
+4. 模型、CLIP、Video VAE、Audio VAE 加载和显存峰值记录。
+5. SageAttention 的实际 backend、版本和 GPU capability 记录。
+6. Block Cache 参数解析和关闭/开启状态检查。
+7. 固定输入 smoke 的完整媒体解码、尺寸、FPS、时长、音频声道和 manifest 校验。
 
 预热期间不领取公共 Task，指标必须区分 `time_to_ready` 和 `warm_attempt_duration`。
 

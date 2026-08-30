@@ -48,11 +48,11 @@ flowchart LR
 
 - 从 PostgreSQL 获取权威 Task 和容量状态，从 Redis 获取可重建的候选索引。
 - 执行优先级、项目配额和加权公平调度。
-- 为 Task 选择 Model Release、Model Pool 和可用 Replica。
-- 计算每个 Model Pool 的期望容量和跨区域 Placement 计划。
+- 为 Task 选择 Model Release、已绑定该 Release 的 GPU Pool 和可用 Replica。
+- 计算每个 GPU Pool 的期望容量和跨区域 Placement 计划。
 - 创建执行租约并生成调度决策记录。
 
-Scheduler 以分片主控方式运行。每个 `model_pool_id` 通过 PostgreSQL advisory lock 或租约表确保同一时刻只有一个决策者；其他副本可以并行负责不同池。
+Scheduler 以分片主控方式运行。每个 `gpu_pool_id` 通过 PostgreSQL advisory lock 或租约表确保同一时刻只有一个决策者；其他副本可以并行负责不同池。
 
 ### 2.3 Provider Controller
 
@@ -91,7 +91,8 @@ Worker 永远主动连接该服务；控制面不需要访问供应商提供的�
 首期提供完整管理能力：
 
 - 模型、发布包、能力 Schema 和成熟度。
-- Model Pool 容量、队列、Replica、GPU、区域与价格。
+- GPU Pool 容量、队列、Replica、GPU、区域与价格，以及当前部署 Release。
+- 动态机器/Replica 实时视图：每台机器对应的 Pool、Model/Release、镜像 digest、GPU 规格、Worker 心跳和健康状态。
 - 扩缩容策略编辑、影响预估、版本历史和回滚。
 - Task 检索、状态时间线、Attempt、错误、成本和审计读取。
 - 填写模型镜像地址、自动解析 Release、逐机滚动状态、质量报告、人工批准和紧急禁用。
@@ -102,8 +103,8 @@ Worker 永远主动连接该服务；控制面不需要访问供应商提供的�
 
 模型发布以镜像为交付物。Rollout Controller 可以作为 Provider Controller 的独立工作模式，负责：
 
-- 接收已解析到 OCI digest 的目标模型镜像和目标 Model Pool。
-- 从镜像 OCI label 或固定路径读取 Release Manifest，启动探测 Replica 核对 Model App capabilities。
+- 接收已解析到 OCI digest 的目标模型镜像和发布时选择的目标 GPU Pool；Pool 本身不绑定 Model。
+- 使用发布记录中的镜像地址和环境变量启动探测 Replica，再用 Worker Contract/capabilities 校验实例；不读取镜像 OCI label、annotation 或固定路径中的业务 Manifest。
 - 为每个旧 Replica 建立独立 Rollout Step，按 `pending -> draining/provisioning -> validating -> ready -> replaced` 推进。
 - 遵守 `max_surge`、`max_unavailable`、就绪超时和自动暂停门槛。
 - 失败时停止后续机器，不让部分失败扩散；回滚使用上一 Release digest 执行同一滚动算法。
@@ -118,15 +119,18 @@ File Sweeper 是文件生命周期协调器。它从 PostgreSQL 以 `FOR UPDATE 
 
 ## 3. 数据面
 
-每个 Replica 包含两个逻辑进程：
+每个 Replica 至少包含两个稳定逻辑组件；单镜像部署还包含一个一次性启动阶段：
 
-1. 标准 Worker Agent：由平台维护，使用 Bun 实现。
-2. Model App：由模型团队维护，语言不限，仅监听 localhost。
+1. Weight Bootstrap：按发布变量准备/校验权重，完成后退出。
+2. 标准 Worker Agent：由平台维护，使用 Bun 实现。
+3. Model App：由模型团队维护，语言不限，仅监听 localhost；它可以在内部连接 ComfyUI。
 
 ```mermaid
 flowchart LR
     Control["Worker Control API"] <-->|"注册、长轮询、心跳、结果"| Agent["Worker Agent"]
-    Agent -->|"localhost HTTP"| Model["Model App / ComfyUI Adapter"]
+    Agent -->|"localhost HTTP"| Model["Model App HTTP"]
+    Bootstrap["Weight Bootstrap\n一次性"] --> Model
+    Model --> Comfy["ComfyUI / Runtime"]
     Agent -->|"GET 预签名 URL"| Input[("S3 Input")]
     Agent -->|"PUT 预签名 URL"| Output[("S3 Output")]
     Agent --> Shared["共享工作目录"]
@@ -211,7 +215,7 @@ Worker 正在运行任务时，控制面不会把下一个 Task 直接写入该 
 
 ### 5.1 在线
 
-- 使用常驻 Deployment Model Pool。
+- 使用常驻 Deployment GPU Pool。
 - 只分配已经 `ready` 且模型版本完全匹配的 Replica。
 - 无空闲容量时任务保持排队，Autoscaler 生成扩容计划。
 - 队列持续增长时按服务时间、并发槽位、预计清空时间和边际 GPU 成本计算扩容；不会把排队任务误报为已被 Worker 接受。

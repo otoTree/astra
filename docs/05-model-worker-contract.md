@@ -18,6 +18,8 @@ Model App 只需实现 localhost HTTP 合同。它不得直接消费平台队列
 flowchart LR
     Control["Worker Control API"] <-->|"出站 HTTPS"| Agent["Bun Worker Agent"]
     Agent <-->|"127.0.0.1 HTTP"| App["Model App"]
+    Bootstrap["Weight Bootstrap\n一次性准备"] --> App
+    App --> Comfy["ComfyUI / 推理服务"]
     Agent <--> WorkDir["共享任务目录"]
     App <--> WorkDir
     Agent <-->|"短期预签名 URL"| S3[("S3")]
@@ -28,10 +30,36 @@ flowchart LR
 - Agent 不开放供应商公网推理端口。
 - 每个 Task 使用独立目录 `/work/tasks/{attempt_id}`。
 - 容器以非 root 用户运行；目录配额和 inode 限额由部署定义。
+- 权重准备是 Replica 启动阶段的一次性动作：下载/挂载、大小和 SHA-256 校验完成后才启动 Model App；Model App 不负责从公网下载权重。
+- Model App 对外只暴露 localhost Worker Contract；ComfyUI 的 `/prompt`、`/history` 和 `/interrupt` 只允许 Model App 在 loopback 内部调用。
 
-可以使用同 Pod 双容器，也可以在供应商只支持单镜像时由 init/supervisor 启动两个进程。无论物理形式如何，协议边界保持不变。
+可以使用同 Pod 多容器，也可以在供应商只支持单镜像时由 init/supervisor 启动这些阶段。无论物理形式如何，协议边界保持不变。
 
 模型发布在运维界面表现为一个模型镜像地址。多容器环境只替换 Model App 镜像，稳定 Worker Agent sidecar 不随模型滚动；供应商仅支持单镜像时，由构建流水线生成包含 Agent 与 Model App 的 bundle image。两种布局都必须暴露相同 localhost 合同，后台和 Rollout Controller 不区分模型实现语言。
+
+单镜像 Bundle 的进程职责固定为：`weight bootstrap -> Model App/ComfyUI -> Worker Agent`。Worker Agent 负责控制面注册、任务领取、输入下载、结果上传、心跳和排空；Model App 负责把任务转成固定推理服务调用；权重引导器只负责本地资产准备和失败报告。三个阶段不共享业务状态，也不把权重错误伪装成 Worker 注册错误。
+
+```mermaid
+sequenceDiagram
+    participant R as Replica Supervisor
+    participant B as Weight Bootstrap
+    participant M as Model App
+    participant Q as ComfyUI
+    participant A as Worker Agent
+    participant C as Worker Control API
+
+    R->>B: prepare weights
+    B->>B: verify size + SHA-256
+    B-->>R: ready / exit 0
+    R->>M: start Model App
+    M->>Q: start and connect on 127.0.0.1
+    Q-->>M: ready
+    M-->>R: /health/ready = 200
+    R->>A: start Agent
+    A->>M: /v1/capabilities
+    A->>C: register + heartbeat + lease
+    A->>M: inference / status / cancel
+```
 
 ## 3. 版本协商
 

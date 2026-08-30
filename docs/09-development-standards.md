@@ -32,6 +32,8 @@ Provider Adapter 参考实现 + Worker Agent + Model App 参考实现
 - 阶段 0-13 和默认本地开发不得下载模型、VAE、LoRA、文本编码器或其他权重，也不得把权重放入仓库、开发机缓存、Compose volume 或 CI artifact。阶段 14 的隔离拉取必须由用户显式授权，并执行来源、许可证、大小和 SHA-256 校验。
 - 组件、目录、脚本和文档采用正式领域名称；测试专用实现必须按具体技术特征或用途命名，不能让测试属性取代领域名称。
 
+本地应用服务不需要构建控制面镜像。`bun run compose:up` 只启动 PostgreSQL、Redis Cluster 和 MinIO；迁移、Provider Controller、API、调度器和事件服务均从宿主机通过 Bun 启动，并使用 `.env.local` 中指向 Docker 基础设施的连接串。需要验证真实共绩库存时，必须显式配置 `PROVIDER_DRIVER=gongji` 和本地加密凭证，仅执行只读资源同步；常规合同测试仍使用 `reference` Adapter。
+
 ## 3. 代码组织和依赖方向
 
 目标结构：
@@ -129,10 +131,10 @@ testkit -> all test targets
 
 - Provider Adapter 只实现通用资源、Deployment、Batch Job、预热、删除、账单和状态接口；共绩签名和 DTO 不得泄漏到 Scheduler。
 - Provider 操作必须有超时、指数退避、Retry-After、熔断、幂等操作键和 reconcile；签名错误不能无限重试。
-- 模型镜像地址创建 Release 时解析并固定 OCI digest，记录签名、SBOM、Manifest、工作流/节点/权重 hash 和能力 Schema。
-- 共绩预热实例通过 readiness、capabilities、smoke、显存余量和媒体验收后才接收新任务。
+- 模型镜像地址创建 Release 时解析并固定 OCI digest；平台记录签名、SBOM、工作流/节点/权重 hash 和能力 Schema 等已登记证据，不把镜像内业务 Manifest、label 或 annotation 当作配置来源。
+- 默认使用共绩预热实例，并通过 readiness、capabilities、smoke、显存余量和媒体验收后才接收新任务；Rollout 可显式跳过预热，但不能跳过 Worker 验证门，且必须记录冷启动风险。
 - 旧 Release 先关闭 `accept_new_tasks`，允许切换前已创建任务排空；队列清零后关闭 `accept_existing_tasks`、发送 drain、接收 `drained`，再回收。
-- 回滚先切 Alias、再预热上一稳定 digest；运行中任务默认完成，候选未执行任务必须审计重绑定或显式失败，不能继续执行已禁用版本。
+- 回滚先恢复 Pool deployment/routing、再预热 source 固定 digest；Pool Rollout 不自动修改 Model Alias。运行中任务默认完成，候选未执行任务必须审计重绑定或显式失败，不能继续执行已禁用版本。
 
 ## 10. 安全、日志和管理台
 

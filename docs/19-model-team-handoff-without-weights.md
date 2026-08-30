@@ -6,13 +6,13 @@
 
 - `Model App Worker Contract v1`：能力发现、执行、进度、取消、健康、幂等 `execution_key` 和输出 manifest。
 - 原始产物路径：Agent 只校验 MIME、hash、完整媒体解码和 Release Schema，再把模型生成的原始字节上传到 S3；平台不转码。
-- Release Manifest：记录 OCI digest、工作流 hash、组件 commit、权重逻辑名/大小/SHA-256 元数据、资源要求、能力和输出合同。
+- Release 记录：平台保存 OCI digest、运行所需环境变量、资源要求、能力和输出合同；这些是平台侧审计数据，不要求写入或读取镜像内 Manifest。
 - 发布闭环：预热、readiness/capabilities/smoke/显存门、滚动替换、旧版本排空、回收、暂停和回滚。
 - 无权重参考实现：使用确定性的图片/视频产物验证协议和数据库状态机，不声称模型质量或 GPU 性能。
 
 ## 模型团队必须交付
 
-1. 真实镜像的 OCI digest，以及可审计的镜像 Manifest/签名；OCI manifest 必须携带 `io.astra.release-manifest.v1` 和 `io.astra.workflow-sha256` annotation，供管理台自动解析发布合同。
+1. 真实镜像地址和由平台解析得到的固定 OCI digest，以及镜像签名。模型团队不需要制作或提供镜像内业务 Manifest/annotation；镜像启动后只需通过 Worker Contract 的 `/v1/capabilities` 提供运行能力。
 2. ComfyUI、节点、工作流和运行时的固定 commit/hash。
 3. 每个权重、VAE、LoRA、文本编码器等资产的逻辑名、来源、许可证、大小和 SHA-256；权重只在模型团队受控 Artifact 存储和 GPU 环境出现。
 4. `capabilities`、`parameter_schema`、`output_contract` 与平台 Release Schema 的逐字段对应关系。

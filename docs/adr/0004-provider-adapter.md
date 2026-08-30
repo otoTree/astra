@@ -14,6 +14,9 @@
 - Provider Controller 使用 desired/observed Reconcile，不让 API/Scheduler 直接发供应商写请求。
 - 所有写操作预先创建幂等 Provider Operation，超时后先观察再重试。
 - 原始供应商响应加密保留用于排障，公共 API 只暴露规范化状态和错误。
+- Provider Capacity Offer、GPU Pool 目标、Replica 和写操作都以
+  `provider + region + gpu_sku + gpu_count` 表达整机规格。`available_replicas` 是精确规格可创建实例数；不同卡数规格
+  共享底层供给时不得相加成物理总库存。
 
 ## 结果
 

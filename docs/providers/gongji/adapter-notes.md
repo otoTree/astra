@@ -56,10 +56,30 @@
 - 供应商任务查询是最终一致的；创建后先记录 `provisioning`/`pending`，由 reconcile 读取详情和节点状态推进。
 - Provider 超时不等于资源不存在；必须先查询和对账，再决定重试或创建新操作。
 
-## 4. 与模型镜像 Rollout 的映射
+## 4. GPU 库存和价格归一化
+
+`GET /api/deployment/resource/search` 返回的是可创建的整机规格。同一硬件供给会同时出现 1、2、4、8 卡规格，
+每个规格的 `inventory` 是该整机规格当前可创建的实例数。这些规格共享底层 GPU，不能把
+`inventory * gpu_count` 直接相加。
+
+Adapter 将区域、GPU 型号和 `gpu_count` 作为标准库存规格维度，`available_replicas` 表示该精确整机规格当前可创建
+的实例数。1/2/4/8 卡规格必须分别展示和选择，不能折算后覆盖或合并。因为这些规格共享底层 GPU，管理台可以展示
+单个规格的 `available_replicas * gpu_count`，但不得把不同卡数规格的结果相加后宣称为物理 GPU 总库存。
+
+GPU Pool 目标和 Provider 写操作都必须携带 `gpu_count`。创建 Deployment 时 Adapter 按区域、GPU 型号和卡数
+完全匹配库存大于零的资源 `mark`；Release 的 `resource_requirements.gpu_count` 默认是 1，目标整机卡数不得低于该值。
+
+共绩控制台与实时返回值确认 `price`/`discount_price` 是整机每秒百万分之一元。例如 `550` 对应
+`0.00055 元/秒 = 1.98 元/小时`。转换为 Astra 的分/GPU 小时：
+
+```text
+round(machine_price * 3600 / gpu_count / 10000)
+```
+
+## 5. 与模型镜像 Rollout 的映射
 
 共绩镜像预热接口对应平台的 `prewarm` 操作；弹性 Deployment/节点接口对应 `ensureDeployment`、`resizeDeployment`、`drain` 和 `reclaim`。新镜像必须先预热并通过 Worker readiness、capabilities、smoke 和媒体门，再开放新 Release 接收新任务。旧 Release 通过 Worker `drained` 回报后才允许回收。
 
-## 5. 本地 Provider Adapter 合同参考实现
+## 6. 本地 Provider Adapter 合同参考实现
 
 Provider Adapter 合同参考实现必须覆盖这些类别：资源列表、弹性任务生命周期、镜像预热、Job/队列、节点状态/日志/事件、计费、对象存储和裸金属。它不访问真实共绩，但返回结构应使用详情页中的请求/响应 Schema 和可配置错误码，确保接口在无 GPU 的 Mac 上可验证。

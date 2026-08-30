@@ -116,11 +116,11 @@
 阶段 4 完成证据（2026-08-21）：
 
 - Admin Contract 与实现已覆盖 Model、Release、审批、Pool、四类策略、影响预览、发布、回滚和 Alias 切换；写请求统一要求管理权限、CSRF、`Idempotency-Key`、原因和适用的 `If-Match` 版本条件。
-- Release 创建通过 OCI Distribution API 解析 tag，并校验 `Docker-Content-Digest` 与 Manifest 原始字节 SHA-256 一致后固定 digest；幂等重放直接返回首次结果，不再次解析 mutable tag。
-- PostgreSQL 保存 source image、固定 digest、Manifest/Config digest、审批、Alias 版本、策略版本、不可变影响预览和管理幂等响应。数据库触发器禁止改写 Release 元数据、策略配置、审批、预览、Alias 历史和幂等历史。
-- Pool 默认 disabled；Release 必须审批后才能建池，四类策略必须完成 `validate -> impact_preview -> publish` 后 Pool/Alias 才能激活生产流量。
-- 本地 Registry Contract 提供标准 OCI Manifest 与 Config 响应，不包含镜像 layer、模型运行时或任何权重文件；Release Manifest 只登记权重逻辑名、大小和哈希元数据。
-- Admin Web 已提供镜像地址输入、digest 结果、Model/Release/Pool、资源状态、审批、策略预览/发布/回滚和 Alias 切换操作面。桌面和 390px 浏览器验收无页面级横向溢出，管理写入成功，复查期控制台无错误。
+- Release 创建只通过 OCI Distribution API 固定镜像地址对应的 digest；不读取或解释镜像业务 Manifest、Config、label、annotation 或工作流元数据。幂等重放直接返回首次结果，不再次解析 mutable tag。
+- PostgreSQL 保存 source image、固定 digest、平台登记的环境变量和能力合同、审批、Alias 版本、策略版本、不可变影响预览和管理幂等响应；镜像业务元数据不作为平台事实。
+- GPU Pool 默认 disabled；Pool 可以独立创建和重新规划，不绑定 Model。只有在发布时选择 Pool 并建立 Release 部署绑定后，四类策略才共同决定该 Pool 是否能接收生产流量。
+- 本地 Registry Contract 只用于把镜像地址解析成固定 digest，不读取镜像业务元数据；Release 记录中的运行配置、资源要求和资产哈希由平台/模型团队单独登记。
+- Admin Web 已提供镜像地址与环境变量输入、digest 结果、Model/Release/GPU Pool、资源状态、审批、策略预览/发布/回滚和独立 Alias 切换操作面。桌面和 390px 浏览器验收无页面级横向溢出，管理写入成功，复查期控制台无错误。
 - 验收通过 strict TypeScript、Biome、OpenAPI、迁移 checksum、OCI 摘要单元测试、22 项 PostgreSQL 集成测试与 8 项真实 HTTP 安全/管理合同测试。
 
 本阶段新增并已应用迁移 `0008_admin_management.sql`（checksum `dc83e986c987430ef18cdb399742bfabb0e09abfc008053abce97acb207b4c21`）与 `0009_admin_history_guards.sql`（checksum `95f1ce786db6bc601480ba970dcb5290891d3361b7e1ab4534437ba2a3a5acb3`），后续禁止修改。回滚采用应用回滚：新增表和不可变历史继续保留，旧应用忽略新增字段；不得通过降级迁移删除审批、策略、Alias、幂等或审计历史。
@@ -281,13 +281,13 @@
 - Admin Contract、API 和管理台已提供 Rollout 影响预览、创建、详情、暂停、恢复和回滚。写操作统一执行
   管理员账号/RBAC、CSRF、`Idempotency-Key` 与 `If-Match`，同一 Pool 只允许一个活动 Rollout。
 - Rollout Controller 通过 PostgreSQL HA 租约逐步执行固定 digest 预热、`rollout_reserved` 新 Replica、Worker
-  readiness/capabilities/smoke/output contract 验证、Alias/双接单门切换、旧版本队列排空、Worker drain 和
+  readiness/capabilities/smoke/output contract 验证、Pool deployment/routing/双接单门切换、旧版本队列排空、Worker drain 和
   Provider 回收。运行中的 Attempt 不被发布流程终止，持续排队时使用受 `maximum_extra_cost_minor` 约束的独立
   替换容量。
 - Worker bootstrap token 只以哈希保存在数据库；传给 Provider 的环境材料使用 AES-256-GCM 信封加密，
   Operation、日志、响应和 Provider 快照不出现明文。共绩 Adapter 按供应商文档生成稳定排序的 `env` 数组，
   本地仍只启用 reference Provider。
-- 回滚先把 Alias 和新任务接单门切回 source Release，再执行反向逐机 Rollout；已固定到 candidate Release 的
+- 回滚先把 Pool deployment/routing 和新任务接单门切回 source Release，再执行反向逐机 Rollout；Pool Rollout 不自动修改 Model Alias，已固定到 candidate Release 的
   queued/running Task 仍由 candidate Worker 排空，不修改 Task 的 Release 身份。
 - PostgreSQL 演练覆盖预热、验证、切流、带运行任务排空、`drained` 前禁止回收、最终回收和秘密不泄露；真实
   HTTP 演练覆盖 preview/create/detail/pause/resume/rollback 以及 RBAC、CSRF、幂等和版本条件。Provider
@@ -297,7 +297,7 @@
 
 本阶段迁移 `0015_rollout_control.sql`、`0016_rollout_worker_validation.sql`、
 `0017_provider_operation_secrets.sql` 和 `0018_rollout_controller_lease.sql` 已应用并固定 checksum，禁止修改。
-回滚采用应用回滚：先暂停活动 Rollout，保持 Worker 心跳和运行 Attempt，切回已知稳定 Alias，再停止新版
+回滚采用应用回滚：先暂停活动 Rollout，保持 Worker 心跳和运行 Attempt，切回 Pool 的已知稳定 deployment，再停止新版
 Controller。保留 Rollout/Step/Event、Provider Operation、Replica 和加密引导材料，禁止通过删除状态记录解除
 不确定性；恢复后由确定性 operation key 和数据库租约继续 Reconcile。操作步骤见
 [`runbooks/model-rollout.md`](./runbooks/model-rollout.md)。

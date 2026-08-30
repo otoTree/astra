@@ -205,7 +205,7 @@ volumes: astra-local-postgres, astra-local-redis-*, astra-local-minio
 
 ## 8. SLO 与告警
 
-平台级初始 SLO 需要在上线评审中填入具体值；模型池排队目标由各策略显式配置。建议控制面起始目标：
+平台级初始 SLO 需要在上线评审中填入具体值；GPU Pool 排队目标由各策略显式配置。建议控制面起始目标：
 
 - 公共 API 月可用性 99.9%。
 - Task 查询 P95 小于 300 ms，不含 S3 下载。

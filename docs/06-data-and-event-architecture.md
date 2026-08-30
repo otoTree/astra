@@ -30,10 +30,12 @@ erDiagram
     generation_tasks ||--o{ task_state_events : records
     generation_tasks ||--o{ task_files : references
     files ||--o{ task_files : linked
-    model_releases ||--o{ model_pools : serves
+    gpu_pools ||--o{ pool_deployments : targets
+    model_releases ||--o{ pool_deployments : deploys_to
     model_releases ||--o{ generation_tasks : pins
-    model_pools ||--o{ replicas : contains
-    model_pools ||--o{ scaling_policy_versions : configures
+    gpu_pools ||--o{ replicas : contains
+    gpu_pools ||--o{ scaling_policy_versions : configures
+    pool_deployments ||--o{ replicas : supplies
     capacity_plans ||--o{ provider_operations : realizes
     generation_tasks ||--o{ scheduling_decisions : explains
     outbox_events }o--|| generation_tasks : may_reference
@@ -55,9 +57,10 @@ erDiagram
 | `files` | 对象 key、MIME、大小、哈希、状态、过期和媒体元数据 |
 | `task_files` | Task 与输入/输出文件的 role、顺序和 Attempt 来源 |
 | `idempotency_records` | 项目、端点、Key、规范化请求哈希和 Task |
-| `model_releases` | 不可变发布 manifest、能力和成熟度 |
+| `model_releases` | 平台侧不可变 Release 记录、能力和成熟度；不等于镜像内业务 Manifest |
 | `model_alias_versions` | Alias 灰度规则与 Release 权重 |
-| `model_pools` | Release、Provider、硬件、执行模式和状态 |
+| `gpu_pools` | 独立 GPU 资源分区的 Provider、硬件目标、执行模式、容量策略和状态；不绑定 Model |
+| `pool_deployments` | Pool 在某个时间窗口的 target Release、固定 image digest、Rollout 和版本；一个 Pool 同时只能有一个 target |
 | `scaling_policy_versions` | 不可变策略、预估、发布和回滚信息 |
 | `model_rollouts` | source/target Release、镜像 digest、滚动参数、状态、进度和暂停原因 |
 | `model_rollout_steps` | 每个 Replica 的排空、替换、验证、失败和回滚时间线 |
@@ -71,6 +74,10 @@ erDiagram
 `usage_ledger` 与 `audit_events` 在数据库层使用 `BEFORE UPDATE OR DELETE` 触发器拒绝历史修改。
 修正必须追加冲正或更正事件，不能覆盖原记录。Admission 先锁定项目 `project_quotas` 行，再读取
 当前 Task、reservation 和当日账本，因此并发创建不会越过同一项目限额。
+
+上图使用 `gpu_pools` 和 `pool_deployments` 表示目标领域模型；历史迁移中可能仍保留
+`model_pools` 这一物理表名，但它不能再被解释为 Pool 永久属于某个 Model。实现迁移时应把 Pool
+基础资源与可变的当前部署绑定分开，机器/Replica 通过部署绑定关联到 Model/Release。
 
 ### 2.2 Task 表关键约束
 

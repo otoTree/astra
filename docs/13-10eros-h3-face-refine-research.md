@@ -125,7 +125,7 @@ face_pass_cost ~= detector_cost * frames
 - `max_concurrency=1`，不和主 10Eros 推理共享同一 GPU 槽位。
 - 记录检测、crop/VAE、二次采样、stitch、封装的分段耗时和显存峰值。
 - 以 `512x512`、`640x640`、`768x768` 和 4/8/20 steps 做离线矩阵；没有真实 GPU 数据前不写固定 ETA 或成本倍数。
-- 把 FaceRefine 作为独立 Model Pool 或至少独立 capacity class，调度器使用实际 GPU 秒预测，不使用输出视频秒数代替服务时间。
+- 把 FaceRefine 部署到独立 GPU Pool 或至少独立 capacity class，调度器使用实际 GPU 秒预测，不使用输出视频秒数代替服务时间。
 - SAM 逐帧推理默认排除生产热池；如果启用，必须记录其 GPU/CPU 占用、取消响应和每帧耗时。
 
 `H3FaceStitch` 自身按最多 32 帧分块，尝试控制回贴显存；这不等于整个 pipeline 支持大并发。`H3FaceMaskSAM` 明确逐帧调用 SAM，并在源码中主动检查取消，但长视频仍可能产生分钟级额外耗时。

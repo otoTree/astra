@@ -60,6 +60,9 @@
 | [18-production-capacity-acceptance.md](./18-production-capacity-acceptance.md) | Helm、安全、故障演练与 10-50 GPU 无权重容量验收 | SRE、QA、平台研发 |
 | [19-model-team-handoff-without-weights.md](./19-model-team-handoff-without-weights.md) | 无模型权重的 Model App 交接合同、验收清单和人类推理边界 | 模型团队、平台研发、QA |
 | [20-work-fisher-h3-model-app-preparation.md](./20-work-fisher-h3-model-app-preparation.md) | Work-Fisher H3 参考媒体工作流、三档分辨率、远端权重启动和 Model App 准备方案 | 模型工程、平台研发、SRE、QA |
+| [21-linear-model-release-process.md](./21-linear-model-release-process.md) | 模型 Release 从登记到验证、切换、收尾的线性简化流程、状态映射和回滚图 | 模型工程、平台研发、SRE、QA、项目负责人 |
+| [23-minimax-h3-image-build-provenance.md](./23-minimax-h3-image-build-provenance.md) | MiniMax H3 Harbor 镜像构建溯源、ComfyUI 版本和更新机制验证 | 模型工程、平台研发、SRE、供应链 |
+| [24-real-existing-reference-slots-validation.md](./24-real-existing-reference-slots-validation.md) | MiniMax H3 现有参考槽位真实共绩联调、URL 输入、输出和回收验收 | 模型工程、平台研发、QA、SRE |
 | [runbooks/model-rollout.md](./runbooks/model-rollout.md) | 固定 digest 模型发布、暂停、排空、回滚和故障处置手册 | SRE、发布人员、值班人员 |
 | [runbooks/disaster-recovery.md](./runbooks/disaster-recovery.md) | PostgreSQL、Redis Streams、S3、Provider 和 Worker 灾难恢复顺序 | SRE、值班人员 |
 | [providers/gongji/README.md](./providers/gongji/README.md) | 共绩算力 67 个 Open API 的本地原始文档、接口索引和 Adapter 说明 | Provider、调度、SRE |
@@ -77,6 +80,8 @@
 - [ADR-0007：独立媒体验证与文件过期协调](./adr/0007-isolated-media-validation-and-expiration.md)
 - [ADR-0008：真实模型运行时由人类模型团队交付](./adr/0008-human-owned-model-runtime-delivery.md)
 - [ADR-0010：平台自管理管理员身份](./adr/0010-platform-managed-admin-identity.md)
+- [ADR-0011：Worker 运行时阶段拆分](./adr/0011-worker-runtime-stages.md)
+- [ADR-0012：实验性 Direct ComfyUI 主动派发](./adr/0012-direct-comfyui-dispatch.md)
 
 ## 核心术语
 
@@ -85,7 +90,7 @@
 | Task | 一次图片或视频生成的永久业务记录，也是统一查询对象。 |
 | Attempt | Task 的一次实际执行尝试；重试会创建新的 Attempt，不复用执行身份。 |
 | Model Release | 不可变的模型、镜像、工作流、节点、权重和能力 Schema 组合。 |
-| Model Pool | 同一 Model Release 与硬件规格形成的调度和扩缩容单元。 |
+| GPU Pool | 独立的 GPU 算力资源分区；可混合不同 GPU 类型、单卡和多卡目标，稳定运行时只部署一个镜像。 |
 | Replica | 可领取一个或多个任务的运行中 Worker Agent 与模型应用实例。 |
 | Worker Agent | 平台提供的 Bun 代理，负责领取任务、素材传输、租约和状态上报。 |
 | Model App | 任意语言实现的模型进程，通过 localhost HTTP 合同接受推理。 |

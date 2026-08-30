@@ -456,7 +456,7 @@ stateDiagram-v2
 
 - 基础设施类且 `retryable=true` 的失败可以创建新 Attempt。
 - 输入不合法、模型拒绝、确定性 OOM 和输出验收失败默认不自动重试。
-- 最大 Attempt 数由 Model Pool Retry Policy 决定，默认 2 次，不含首次执行。
+- 最大 Attempt 数由 GPU Pool Retry Policy 决定，默认 2 次，不含首次执行。
 - 客户端始终查询同一个 Task ID。
 
 ## 8. 查询和分页
@@ -649,11 +649,12 @@ PostgreSQL 在 Task/File 创建事务内执行权威 Admission Control。幂等�
 管理 API 位于 `/admin/v1`，使用平台管理员 Session，不与公共 API Key 混用：
 
 - `/api-keys`：创建、列出和吊销调用方 API Key。创建响应中的 `api_key` 明文只出现一次；列表、重放响应、审计和日志只保留前缀、末四位、Scope、状态和时间。
-- `/models`：创建和查看 Model 基础记录。Model 只承载 API 路由 alias 与图片/视频类型；镜像、环境变量、能力和版本在 Release 中维护。
+- `/models`：创建和查看 Model 基础记录；`PATCH /models/{id}` 可下架或重新启用，`DELETE /models/{id}` 可永久删除。下架在同一事务中关闭该模型所有 Release 的新任务入口，已有 Task 继续排空；重新启用只恢复此前活动 Alias 指向的已批准 Release。永久删除必须先下架，并且模型不能存在 Release、Alias 或 Rollout 引用；审计历史永久保留。所有状态变更和删除都要求 `If-Match`、幂等键、原因、RBAC 与审计。
 - `/model-releases`、`/model-aliases`。
-- `/model-pools`、`/scaling-policies`、`/placement-policies`。
-- `/model-pools/{id}/capacity-policy`、`/model-pools/{id}/service-time-buckets`、`/model-pools/{id}/capacity-policy/impact-preview`。
-- `/providers`、`/regions`、`/resources`、`/replicas`。
+- `/pools`：创建和查看独立 GPU Pool；`PATCH /pools/{id}` 可修改停用池的 GPU 供给目标与执行模式，也可停用或重新启用。修改供给前必须先停用并完成 Replica 与 Rollout 排空。`DELETE /pools/{id}` 仅永久删除从未产生策略、Replica、Worker、调度、Attempt、Rollout、服务时间或容量计划历史的停用池；已有历史的池保留为 `disabled`，禁止级联删除不可变记录。所有变更都要求 `If-Match`、幂等键、原因、RBAC 与审计。Pool 不绑定 Model；发布接口另行选择一个或多个 Pool 建立部署绑定，单个 Pool 同时只运行一个镜像。部署绑定不承诺常驻副本数，`min_ready_replicas`、`max_replicas`、当前/期望副本数和最近 Capacity Plan 由容量策略动态决定。
+- `/scaling-policies`、`/placement-policies`。
+- `/pools/{id}/capacity-policy`、`/pools/{id}/service-time-buckets`、`/pools/{id}/capacity-policy/impact-preview`。
+- `/providers`、`/regions`、`/resources`、`/replicas`。`GET /replicas` 返回已启动机器的 Pool、Model/Release、镜像 digest、Provider 实例、GPU 规格、desired/observed 状态、Worker 心跳、健康原因和槽位；它是动态机器视图，不等同于 Pool 的库存快照。管理台按 Pool、Release、Provider、GPU、区域和状态筛选，默认每 5 秒刷新。
 - `GET/POST /provider-credentials/gongji` 与 `POST /provider-credentials/gongji/revoke`：仅管理员可查询元数据、轮换和吊销共绩 Token；响应、审计和日志不得包含明文。
 - `POST /provider-syncs/gongji` 与 `GET /provider-syncs`：管理员可以显式请求立即同步共绩 GPU 资源。Admin API 只登记带审计的期望状态，Provider Controller 使用共绩 `GET /api/deployment/resource/search` 拉取地区、GPU 型号、可用数量和价格并原子发布库存快照；管理 API 不直接连接供应商。
 - `/tasks`、`/tasks/{id}/attempts`、`/tasks/{id}/audit`。
@@ -686,18 +687,14 @@ Key 只存 Argon2id 哈希。管理台不会再次显示完整 Key；丢失后�
   "model_alias": "minimax-h3-krea2-v4",
   "image": "registry.internal/h3:v4.2.0",
   "registry_credential_id": "regcred_model_registry",
-  "target_pool_ids": ["pool_h3_4090_online"],
-  "rollout": {
-    "max_surge": 1,
-    "max_unavailable": 0,
-    "readiness_timeout_seconds": 1800,
-    "progress_deadline_seconds": 7200,
-    "pause_on_failure": true
-  }
+  "environment": {
+    "MODEL_MODE": "production"
+  },
+  "reason": "Register model image"
 }
 ```
 
-服务端必须在返回前解析 OCI manifest，将 tag 固定为 `image_digest`，读取镜像内 Release Manifest 并完成签名、架构和基础 Schema 校验。返回 `201` draft Release：
+服务端必须在返回前把镜像地址解析为固定 `image_digest`；这一步只为固定可回滚的镜像版本，不读取镜像内业务 Manifest、annotation、label 或工作流文件。Release 创建后状态为待能力探测，首个验证 Replica 启动时由 Worker Agent 调用 `/v1/capabilities` 并固化运行能力，探测完成前不得接收任务。返回 `201` draft Release：
 
 ```json
 {
@@ -707,20 +704,36 @@ Key 只存 Argon2id 哈希。管理台不会再次显示完整 Key；丢失后�
   "image_source": "registry.internal/h3:v4.2.0",
   "image_digest": "registry.internal/h3@sha256:8f1c...",
   "status": "draft",
-  "manifest_status": "verified",
-  "rollout_preview_id": "preview_019c0...",
+  "capabilities_status": "pending",
   "created_at": 1787148000
 }
 ```
 
 同一次 Release 和 Rollout 只使用 `image_digest`，即使 tag 后续被覆盖也不重新解析。Registry 凭证由运维预先配置和选择，接口不接收明文用户名/密码。
 
-创建 Release 时管理台只提交已有 `model_id`、`source_image`、可选的非敏感 `environment` 和原因。Release Manifest 与工作流哈希必须由镜像 OCI annotation 提供；旧客户端仍可同时提交 `manifest` 与 `workflow_hash`，但管理台不提供 JSON 编辑入口。环境变量名称和值按 Release Schema 校验，平台保留变量和疑似密钥变量直接拒绝。
+创建 Release 时管理台只提交已有 `model_id`、`source_image`、可选的非敏感 `environment` 和原因。`manifest` 与 `workflow_hash` 仅为旧客户端兼容字段，不再是必填项；管理台不提供 JSON 编辑入口。环境变量名称和值按 Release Schema 校验，平台保留变量和疑似密钥变量直接拒绝。能力以镜像运行时的 Worker Contract 为准。
 
 ### 13.2 启动和管理滚动发布
 
 - `POST /admin/v1/model-releases/{release_id}/validate`：启动探测 Replica，核对 capabilities、健康和最小推理。
-- `POST /admin/v1/rollouts`：引用通过验证的 Release、预览 ID 和目标池，创建 Rollout。
+- `POST /admin/v1/rollouts`：引用通过验证的 Release、一个或多个目标 GPU Pool 和预览 ID，创建 Rollout；目标 Pool 可以当前运行任意其他镜像，每个目标 Pool 生成独立 Rollout，Pool 内逐机替换镜像。Rollout 创建即关闭旧 Replica 的新任务入口并开始排空；新 target ready 前新 Task 保持排队。
+
+```json
+{
+  "release_id": "release_019c0...",
+  "target_pool_ids": ["pool_gpu_4090_online", "pool_gpu_h20_batch"],
+  "strategy": {
+    "max_surge": 1,
+    "max_unavailable": 0,
+    "readiness_timeout_seconds": 1800,
+    "progress_deadline_seconds": 7200,
+    "pause_on_failure": true
+  },
+  "reason": "Deploy release to selected GPU pools"
+}
+```
+
+首次发布使用 Initial Rollout：发布请求从已划分的 Pool 中选择一个或多个目标，建立本次 Release 部署绑定；目标池即使已有其他镜像，也通过逐机方式预热、验证和替换镜像。只有存在旧 Replica 时才执行旧镜像排空，Pool 本身不永久绑定 Model。
 - `GET /admin/v1/rollouts/{rollout_id}`：返回总进度和每台 Replica 的旧/新 digest、状态、错误与时间。
 - `POST /admin/v1/rollouts/{rollout_id}/pause`：停止推进新机器，不中断运行 Task。
 - `POST /admin/v1/rollouts/{rollout_id}/resume`：从未完成 Step 继续。
@@ -730,7 +743,7 @@ Rollout 状态为 `pending | validating | rolling | paused | completed | failed 
 
 ### 13.3 容量策略接口
 
-`GET /admin/v1/model-pools/{pool_id}/capacity-policy` 返回当前 active policy；`PUT` 使用 `If-Match` 更新草稿，`POST /capacity-policy/impact-preview` 生成影响预估，`POST /capacity-policy/publish` 立即发布已验证版本。
+`GET /admin/v1/pools/{pool_id}/capacity-policy` 返回当前 active policy；`PUT` 使用 `If-Match` 更新草稿，`POST /capacity-policy/impact-preview` 生成影响预估，`POST /capacity-policy/publish` 立即发布已验证版本。
 
 ```json
 {
