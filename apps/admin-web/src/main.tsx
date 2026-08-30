@@ -54,6 +54,8 @@ const poolErrorMessage = (cause: unknown, fallback: string): string => {
 const releaseErrorMessage = (cause: unknown, fallback: string): string => {
   const code = cause instanceof Error ? cause.message : fallback;
   const messages: Record<string, string> = {
+    approved_release_not_found: "Release 不存在、尚未批准，或不属于当前模型。",
+    alias_not_found: "模型 alias 不存在，请刷新后重试。",
     rollout_pool_not_active: "目标 GPU Pool 当前已停用，请先在容量页启用后再发布。",
     rollout_target_not_found: "目标 GPU Pool 不存在或已被删除，请刷新后重试。",
     release_policy_incomplete: "目标 GPU Pool 尚未发布完整的容量、预算、区域和重试策略。",
@@ -1902,6 +1904,164 @@ function ReleaseWorkbench({
   );
 }
 
+function PublicTrafficPanel({ canManage }: { canManage: boolean }) {
+  const [releases, setReleases] = useState<Row[]>([]);
+  const [aliases, setAliases] = useState<Row[]>([]);
+  const [rollouts, setRollouts] = useState<Row[]>([]);
+  const [selected, setSelected] = useState<Row | null>(null);
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(async () => {
+    const [releaseList, aliasList, rolloutList] = await Promise.all([
+      api<ListResponse>("/admin/v1/releases?limit=200"),
+      api<ListResponse>("/admin/v1/aliases?limit=200"),
+      api<ListResponse>("/admin/v1/rollouts?limit=200"),
+    ]);
+    setReleases(releaseList.data.filter((row) => row.status === "approved"));
+    setAliases(aliasList.data);
+    setRollouts(rolloutList.data);
+  }, []);
+  useEffect(() => void load().catch(() => setError("public_traffic_load_failed")), [load]);
+
+  const openTraffic = async () => {
+    if (!selected) return;
+    const alias = text(selected.alias, "");
+    const activeAlias = aliases.find((row) => text(row.alias) === alias && row.status === "active");
+    const expectedVersion = activeAlias ? Number(activeAlias.version) : 0;
+    setBusy(true);
+    setError(null);
+    try {
+      await mutate<Row>(
+        `/admin/v1/aliases/${encodeURIComponent(alias)}/switch`,
+        "POST",
+        {
+          model_id: text(selected.model_id),
+          release_id: text(selected.id),
+          expected_version: expectedVersion,
+          reason,
+        },
+        crypto.randomUUID(),
+        expectedVersion,
+      );
+      setSelected(null);
+      setReason("");
+      await load();
+    } catch (cause) {
+      setError(releaseErrorMessage(cause, "public_traffic_open_failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const candidates = releases.filter((release) => release.accept_new_tasks !== true);
+  return (
+    <section className="band">
+      <div className="section-title section-title-actions">
+        <div className="title-group">
+          <h2>公共流量</h2>
+          <span>{candidates.length} 条待切换</span>
+        </div>
+      </div>
+      <p className="section-note">
+        Rollout 完成只代表实例已替换。只有能力验证通过且存在已完成 Rollout 的 Release，才能在这里切换模型 alias
+        并接收公共任务。
+      </p>
+      {releases.length === 0 ? (
+        <Empty label="暂无已批准 Release" />
+      ) : (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>模型 alias</th>
+                <th>Release</th>
+                <th>能力</th>
+                <th>成熟度</th>
+                <th>接收公共任务</th>
+                {canManage && <th aria-label="操作" />}
+              </tr>
+            </thead>
+            <tbody>
+              {releases.map((release) => {
+                const rolledOut = rollouts.some(
+                  (rollout) => text(rollout.target_release_id) === text(release.id) && rollout.status === "completed",
+                );
+                const verified = release.capabilities_status === "verified";
+                const enabled = release.accept_new_tasks === true;
+                return (
+                  <tr key={text(release.id)}>
+                    <td className="mono">{text(release.alias)}</td>
+                    <td className="mono">{text(release.id)}</td>
+                    <td>
+                      <Status value={text(release.capabilities_status, "unknown")} />
+                    </td>
+                    <td>
+                      <Status value={release.maturity} />
+                    </td>
+                    <td>
+                      <Status value={enabled ? "enabled" : "disabled"} />
+                    </td>
+                    {canManage && (
+                      <td className="action-cell">
+                        {enabled ? (
+                          <span className="section-note">已开放</span>
+                        ) : (
+                          <button
+                            className="primary compact-action"
+                            type="button"
+                            disabled={!verified || !rolledOut}
+                            title={!verified ? "等待能力验证" : !rolledOut ? "等待 Rollout 完成" : "开放公共流量"}
+                            onClick={() => {
+                              setError(null);
+                              setReason("");
+                              setSelected(release);
+                            }}
+                          >
+                            开放公共流量
+                          </button>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {error && <div className="operation-result operation-error">{error}</div>}
+      {selected && (
+        <Modal title="开放公共流量" onClose={() => !busy && setSelected(null)}>
+          <p className="section-note">
+            即将把 <span className="mono">{text(selected.alias)}</span> 指向 Release{" "}
+            <span className="mono">{text(selected.id)}</span>，之后新任务会进入该 Release。
+          </p>
+          <label>
+            操作原因
+            <input
+              required
+              minLength={8}
+              value={reason}
+              onChange={(event) => setReason(event.target.value)}
+              placeholder="说明开放公共流量原因"
+            />
+          </label>
+          {error && <div className="operation-result operation-error">{error}</div>}
+          <div className="modal-actions">
+            <button className="secondary" disabled={busy} type="button" onClick={() => setSelected(null)}>
+              取消
+            </button>
+            <button className="primary" disabled={busy || reason.trim().length < 8} type="button" onClick={openTraffic}>
+              {busy ? "切换中" : "确认开放"}
+            </button>
+          </div>
+        </Modal>
+      )}
+    </section>
+  );
+}
+
 type CapacitySection = "inventory" | "pools" | "policies" | "runtime" | "endpoints" | "provider";
 
 const policyTypes = ["capacity", "budget", "region", "retry"] as const;
@@ -2372,6 +2532,7 @@ function App() {
             {session.permissions.includes("releases:write") && session.permissions.includes("rollouts:write") && (
               <ReleaseWorkbench onOpenCapacity={() => setView("capacity")} initialReleaseId={releaseToPublish} />
             )}
+            <PublicTrafficPanel canManage={session.permissions.includes("rollouts:write")} />
             <ResourceTable
               title="Release"
               path="/admin/v1/releases"

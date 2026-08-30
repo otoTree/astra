@@ -733,6 +733,15 @@ textarea {
   border-color: #8f9aaa;
   background: #f3f5f7;
 }
+.compact-action {
+  min-height: 32px;
+  padding: 6px 10px;
+  white-space: nowrap;
+}
+.compact-action:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
 .model-disabled td:not(.action-cell) {
   color: #7b8491;
   background: #fafbfc;
