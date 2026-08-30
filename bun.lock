@@ -112,6 +112,14 @@
         "@astra/observability": "workspace:*",
       },
     },
+    "apps/worker-dispatcher": {
+      "name": "@astra/worker-dispatcher",
+      "version": "0.1.0",
+      "dependencies": {
+        "@astra/contracts": "workspace:*",
+        "@astra/database": "workspace:*",
+      },
+    },
     "model-workers/reference": {
       "name": "@astra/reference-model-app",
       "version": "0.1.0",
@@ -232,6 +240,8 @@
     "@astra/testkit": ["@astra/testkit@workspace:packages/testkit"],
 
     "@astra/worker-agent": ["@astra/worker-agent@workspace:apps/worker-agent"],
+
+    "@astra/worker-dispatcher": ["@astra/worker-dispatcher@workspace:apps/worker-dispatcher"],
 
     "@aws-sdk/checksums": ["@aws-sdk/checksums@3.1000.28", "", { "dependencies": { "@aws-sdk/core": "^3.977.8", "@aws-sdk/types": "^3.974.4", "@smithy/core": "^3.31.1", "@smithy/types": "^4.16.1", "tslib": "^2.6.2" } }, "sha512-VCpnmyHQ1IH49ni3LXnQj7DPr7rmcJmzYeiCkYdCcfgNtkvOj38cdcL9lapBWoItZWFACJPFJlymqC7/gem3Gw=="],
 
