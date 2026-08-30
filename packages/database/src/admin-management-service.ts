@@ -101,6 +101,35 @@ const releaseManifestForModel = (
         ...(Object.keys(environment).length > 0 ? { runtime_environment: environment } : {}),
         ...(remotePorts ? { remote_ports: remotePorts } : {}),
       };
+
+const directH3Capabilities = {
+  fps: [24],
+  durations: [4, 5, 10, 15],
+  audio_modes: ["native", "none", "reference"],
+  input_roles: ["reference_image", "first_frame", "last_frame", "reference_video", "source_video", "reference_audio", "reference_video_audio", "source_audio"],
+  input_types: ["image", "video", "audio"],
+  resolutions: ["0.5mp", "1mp"],
+  aspect_ratios: ["16:9"],
+  resolution_matrix: {
+    "16:9/0.5mp": { width: 768, height: 432 },
+    "16:9/1mp": { width: 1280, height: 720 },
+  },
+};
+
+const directRuntimeCapabilities = (manifest: unknown, profile: unknown): Record<string, unknown> => {
+  const source = manifest && typeof manifest === "object" && !Array.isArray(manifest)
+    ? (manifest as Record<string, unknown>)
+    : {};
+  const existing = source.capabilities && typeof source.capabilities === "object" && !Array.isArray(source.capabilities)
+    ? (source.capabilities as Record<string, unknown>)
+    : {};
+  return {
+    ...source,
+    capability_source: "direct_comfyui_probe",
+    workflow_profile: typeof profile === "string" ? profile : "minimax-h3-ref2va",
+    capabilities: Object.keys(existing).length > 0 ? existing : directH3Capabilities,
+  };
+};
 const id = (prefix: string): string => `${prefix}_${Bun.randomUUIDv7()}`;
 const unix = (value: Date | string): number => Math.floor(new Date(value).getTime() / 1000);
 const publicApiScopes = new Set([
@@ -1297,7 +1326,8 @@ export class AdminManagementService {
     input: Readonly<{ model_id: string; release_id: string; expected_version: number; reason: string }>,
   ) {
     return this.mutate(actor, `aliases:switch:${alias}`, idempotencyKey, input, async (transaction) => {
-      const releases = await transaction`SELECT r.id, r.image_digest FROM model_releases r
+      const releases = await transaction`SELECT r.id, r.image_digest, r.dispatch_mode, r.capabilities_status,
+          r.manifest, r.runtime_capabilities, r.workflow_profile FROM model_releases r
         JOIN models m ON m.id=r.model_id
         WHERE r.id=${input.release_id} AND r.model_id=${input.model_id} AND r.project_id=${actor.projectId}
           AND r.status='approved' AND m.alias=${alias} FOR SHARE`;
@@ -1319,7 +1349,17 @@ export class AdminManagementService {
         ${version}, 'active', ${input.reason}, ${actor.actorId}, ${this.now().toISOString()}
       )`;
       await transaction`UPDATE model_releases SET accept_new_tasks=false WHERE model_id=${input.model_id}`;
-      await transaction`UPDATE model_releases SET accept_new_tasks=true WHERE id=${input.release_id}`;
+      if (String(releases[0].dispatch_mode) === "direct_comfyui") {
+        await transaction`UPDATE model_releases SET
+            capabilities_status='verified',
+            runtime_capabilities=${JSON.stringify(
+              directRuntimeCapabilities(releases[0].runtime_capabilities ?? releases[0].manifest, releases[0].workflow_profile),
+            )},
+            accept_new_tasks=true
+          WHERE id=${input.release_id}`;
+      } else {
+        await transaction`UPDATE model_releases SET accept_new_tasks=true WHERE id=${input.release_id}`;
+      }
       await this.audit(transaction, actor, request, "model_alias.switch", "model_alias", alias, input.reason, {
         release_id: input.release_id,
         image_digest: releases[0].image_digest,

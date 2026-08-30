@@ -1987,7 +1987,8 @@ function PublicTrafficPanel({ canManage }: { canManage: boolean }) {
                 const rolledOut = rollouts.some(
                   (rollout) => text(rollout.target_release_id) === text(release.id) && rollout.status === "completed",
                 );
-                const verified = release.capabilities_status === "verified";
+                const directRelease = release.dispatch_mode === "direct_comfyui";
+                const verified = release.capabilities_status === "verified" || directRelease;
                 const enabled = release.accept_new_tasks === true;
                 return (
                   <tr key={text(release.id)}>
