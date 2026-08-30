@@ -232,6 +232,12 @@ export class DirectDispatchRepository {
   static requestHash(request: unknown): string {
     const canonicalize = (value: unknown): unknown => {
       if (Array.isArray(value)) return value.map(canonicalize);
+      // Never expand media bytes into a JSON object. Direct dispatch inputs can
+      // contain tens of megabytes of Uint8Array data; hashing the digest keeps
+      // claimReserved below the lease window while preserving idempotency.
+      if (value instanceof Uint8Array) {
+        return { __bytes_sha256: createHash("sha256").update(value).digest("hex"), length: value.byteLength };
+      }
       if (value && typeof value === "object")
         return Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonicalize(item)]));
       return value;
