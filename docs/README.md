@@ -63,6 +63,7 @@
 | [21-linear-model-release-process.md](./21-linear-model-release-process.md) | 模型 Release 从登记到验证、切换、收尾的线性简化流程、状态映射和回滚图 | 模型工程、平台研发、SRE、QA、项目负责人 |
 | [23-minimax-h3-image-build-provenance.md](./23-minimax-h3-image-build-provenance.md) | MiniMax H3 Harbor 镜像构建溯源、ComfyUI 版本和更新机制验证 | 模型工程、平台研发、SRE、供应链 |
 | [24-real-existing-reference-slots-validation.md](./24-real-existing-reference-slots-validation.md) | MiniMax H3 现有参考槽位真实共绩联调、URL 输入、输出和回收验收 | 模型工程、平台研发、QA、SRE |
+| [25-minimax-h3-ref-api-curl.md](./25-minimax-h3-ref-api-curl.md) | MiniMax H3 Ref 公共视频 API 的 CURL 示例、字段、能力值、轮询、取消和错误 | API 调用方、模型工程、QA |
 | [runbooks/model-rollout.md](./runbooks/model-rollout.md) | 固定 digest 模型发布、暂停、排空、回滚和故障处置手册 | SRE、发布人员、值班人员 |
 | [runbooks/disaster-recovery.md](./runbooks/disaster-recovery.md) | PostgreSQL、Redis Streams、S3、Provider 和 Worker 灾难恢复顺序 | SRE、值班人员 |
 | [providers/gongji/README.md](./providers/gongji/README.md) | 共绩算力 67 个 Open API 的本地原始文档、接口索引和 Adapter 说明 | Provider、调度、SRE |
