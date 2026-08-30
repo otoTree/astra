@@ -51,26 +51,31 @@ services:
   redis-node-2:
     image: redis@sha256:b2b95679e3b46fb51864949ed25ea976fc3a6bcc00a40a1bc00d568cb2822e50
     command: ["redis-server", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000", "--appendonly", "yes", "--protected-mode", "no"]
+    ports: ["${ASTRA_LOCAL_REDIS_NODE_2_PORT:-56381}:6379"]
     volumes: ["astra-local-redis-2:/data"]
     networks: [astra-local-network]
   redis-node-3:
     image: redis@sha256:b2b95679e3b46fb51864949ed25ea976fc3a6bcc00a40a1bc00d568cb2822e50
     command: ["redis-server", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000", "--appendonly", "yes", "--protected-mode", "no"]
+    ports: ["${ASTRA_LOCAL_REDIS_NODE_3_PORT:-56382}:6379"]
     volumes: ["astra-local-redis-3:/data"]
     networks: [astra-local-network]
   redis-node-4:
     image: redis@sha256:b2b95679e3b46fb51864949ed25ea976fc3a6bcc00a40a1bc00d568cb2822e50
     command: ["redis-server", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000", "--appendonly", "yes", "--protected-mode", "no"]
+    ports: ["${ASTRA_LOCAL_REDIS_NODE_4_PORT:-56383}:6379"]
     volumes: ["astra-local-redis-4:/data"]
     networks: [astra-local-network]
   redis-node-5:
     image: redis@sha256:b2b95679e3b46fb51864949ed25ea976fc3a6bcc00a40a1bc00d568cb2822e50
     command: ["redis-server", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000", "--appendonly", "yes", "--protected-mode", "no"]
+    ports: ["${ASTRA_LOCAL_REDIS_NODE_5_PORT:-56384}:6379"]
     volumes: ["astra-local-redis-5:/data"]
     networks: [astra-local-network]
   redis-node-6:
     image: redis@sha256:b2b95679e3b46fb51864949ed25ea976fc3a6bcc00a40a1bc00d568cb2822e50
     command: ["redis-server", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000", "--appendonly", "yes", "--protected-mode", "no"]
+    ports: ["${ASTRA_LOCAL_REDIS_NODE_6_PORT:-56385}:6379"]
     volumes: ["astra-local-redis-6:/data"]
     networks: [astra-local-network]
   redis-cluster-init:
@@ -293,6 +298,30 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+
+  worker-dispatcher:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.control-plane
+    command: ["bun", "run", "apps/worker-dispatcher/src/main.ts"]
+    environment:
+      ASTRA_ENV: local
+      DATABASE_URL: postgres://${ASTRA_LOCAL_POSTGRES_USER:?set in .env.local}:${ASTRA_LOCAL_POSTGRES_PASSWORD:?set in .env.local}@postgres:5432/${ASTRA_LOCAL_POSTGRES_DB:?set in .env.local}
+      ASTRA_REQUEST_ENCRYPTION_KEY: ${ASTRA_LOCAL_REQUEST_ENCRYPTION_KEY:?set in .env.local}
+      ASTRA_AUDIT_SIGNING_KEY: ${ASTRA_LOCAL_AUDIT_SIGNING_KEY:?set in .env.local}
+      REDIS_URL: redis://redis-node-1:6379
+      S3_ENDPOINT: http://minio:9000
+      S3_PUBLIC_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${ASTRA_LOCAL_S3_BUCKET:?set in .env.local}
+      S3_ACCESS_KEY: ${ASTRA_LOCAL_S3_ACCESS_KEY:?set in .env.local}
+      S3_SECRET_KEY: ${ASTRA_LOCAL_S3_SECRET_KEY:?set in .env.local}
+      MEDIA_VALIDATOR_URL: http://media-validator:4113
+      MEDIA_VALIDATOR_TOKEN: ${ASTRA_LOCAL_MEDIA_VALIDATOR_TOKEN:?set in .env.local}
+      MEDIA_VALIDATOR_CLIENT_TIMEOUT_SECONDS: 610
+    depends_on:
+      database-migrate: { condition: service_completed_successfully }
+      minio-init: { condition: service_completed_successfully }
+    networks: [astra-local-network]
 
   provider-controller:
     build:

@@ -28,7 +28,6 @@ const allowedTaskIds = new Set(
     .map((value) => value.trim())
     .filter(Boolean),
 );
-if (allowedTaskIds.size === 0) throw new Error("ASTRA_DISPATCH_TASK_IDS is required for local dispatcher");
 const logger = (event: string, fields: Record<string, unknown> = {}) =>
   console.log(JSON.stringify({ component: "worker-dispatcher", event, ...fields }));
 
@@ -50,7 +49,7 @@ const claimable = async (): Promise<Array<Record<string, unknown>>> => {
     JOIN model_pools p ON p.id=a.pool_id AND p.dispatch_mode='direct_comfyui'
     JOIN worker_endpoints e ON e.replica_id=a.replica_id AND e.status='active' AND e.port=8188
     WHERE a.status='reserved' AND l.status='reserved'
-      AND t.id IN ${sql([...allowedTaskIds])}
+      AND (${allowedTaskIds.size === 0} OR t.id = ANY(${sql.array([...allowedTaskIds])}::text[]))
     ORDER BY a.created_at ASC LIMIT 8`;
   return rows as Array<Record<string, unknown>>;
 };
@@ -135,7 +134,10 @@ const dispatchOne = async (row: Record<string, unknown>): Promise<void> => {
   }
 };
 
-logger("started");
+logger("started", {
+  task_filter: allowedTaskIds.size > 0 ? "explicit_allowlist" : "all_reserved_direct_attempts",
+  allowlisted_task_count: allowedTaskIds.size,
+});
 const abort = new AbortController();
 process.on("SIGINT", () => abort.abort());
 process.on("SIGTERM", () => abort.abort());

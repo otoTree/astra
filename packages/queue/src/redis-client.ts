@@ -42,8 +42,34 @@ export interface RedisCommandClient {
   xLen(key: string): Promise<number>;
 }
 
+const localClusterAddressMap = (): Record<string, { host: string; port: number }> | undefined => {
+  const raw = process.env.REDIS_NODE_ADDRESS_MAP;
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const result: Record<string, { host: string; port: number }> = {};
+    for (const [address, value] of Object.entries(parsed)) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const host = (value as { host?: unknown }).host;
+      const port = (value as { port?: unknown }).port;
+      if (typeof host === "string" && Number.isInteger(port) && (port as number) >= 1 && (port as number) <= 65535) {
+        result[address] = { host, port: port as number };
+      }
+    }
+    return Object.keys(result).length > 0 ? result : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 export const createRedisCommandClient = (url: string, mode: RedisDeploymentMode): RedisCommandClient => {
-  const client = mode === "cluster" ? createCluster({ rootNodes: [{ url }] }) : createClient({ url });
+  const addressMap = localClusterAddressMap();
+  const client = mode === "cluster"
+    ? addressMap
+      ? createCluster({ rootNodes: [{ url }], nodeAddressMap: addressMap })
+      : createCluster({ rootNodes: [{ url }] })
+    : createClient({ url });
   client.on("error", () => undefined);
   return client as unknown as RedisCommandClient;
 };

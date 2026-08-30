@@ -7,6 +7,7 @@ export type DirectEndpoint = Readonly<{
   replica_id: string;
   provider_resource_id: string;
   base_url: string;
+  port: number;
   generation: number;
   status: string;
 }>;
@@ -40,7 +41,7 @@ export class DirectDispatchRepository {
     return this.sql.begin(async (tx) => {
       const rows = await tx`SELECT a.id, a.task_id, a.execution_key, a.status, a.release_id,
           l.id AS lease_id, l.version AS lease_version, l.status AS lease_status,
-          e.id AS endpoint_id, e.replica_id, e.provider_resource_id, e.base_url,
+          e.id AS endpoint_id, e.replica_id, e.provider_resource_id, e.base_url, e.port,
           e.generation, e.status AS endpoint_status
         FROM attempts a JOIN leases l ON l.attempt_id=a.id
         JOIN worker_endpoints e ON e.id=${endpointId}
@@ -48,7 +49,7 @@ export class DirectDispatchRepository {
       const row = rows[0];
       if (!row) return undefined;
       if (String(row.status) !== "reserved" || String(row.lease_status) !== "reserved") return undefined;
-      if (String(row.endpoint_status) !== "active") return undefined;
+      if (String(row.endpoint_status) !== "active" || Number(row.port) !== 8188) return undefined;
       const lease = await tx`UPDATE leases SET status='active', version=version+1,
           heartbeat_at=${now.toISOString()}, updated_at=${now.toISOString()}
         WHERE id=${String(row.lease_id)} AND version=${Number(row.lease_version)} AND status='reserved'
@@ -77,6 +78,7 @@ export class DirectDispatchRepository {
           replica_id: String(row.replica_id),
           provider_resource_id: String(row.provider_resource_id),
           base_url: String(row.base_url),
+          port: Number(row.port),
           generation: Number(row.generation),
           status: String(row.endpoint_status),
         },
@@ -202,7 +204,7 @@ export class DirectDispatchRepository {
   }
 
   async endpointForReplica(replicaId: string, port = 8188): Promise<DirectEndpoint | undefined> {
-    const rows = await this.sql`SELECT id, replica_id, provider_resource_id, base_url, generation, status
+    const rows = await this.sql`SELECT id, replica_id, provider_resource_id, base_url, port, generation, status
       FROM worker_endpoints WHERE replica_id=${replicaId} AND port=${port} AND status IN ('active','degraded')
       ORDER BY generation DESC LIMIT 1`;
     const row = rows[0];
@@ -212,6 +214,7 @@ export class DirectDispatchRepository {
           replica_id: String(row.replica_id),
           provider_resource_id: String(row.provider_resource_id),
           base_url: String(row.base_url),
+          port: Number(row.port),
           generation: Number(row.generation),
           status: String(row.status),
         }

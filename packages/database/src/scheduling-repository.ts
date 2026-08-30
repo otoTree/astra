@@ -146,7 +146,7 @@ export class SchedulingRepository {
         AND p.status='active' AND r.desired_state='ready' AND r.observed_state IN ('ready', 'busy')
         AND r.rollout_reserved=false
         AND ((p.dispatch_mode='direct_comfyui' AND EXISTS (SELECT 1 FROM worker_endpoints e
-              WHERE e.replica_id=r.id AND e.status='active'))
+              WHERE e.replica_id=r.id AND e.status='active' AND e.port=8188))
             OR (p.dispatch_mode<>'direct_comfyui' AND w.status IN ('ready', 'busy')
               AND w.last_heartbeat_at IS NOT NULL AND w.last_heartbeat_at>=${freshAfter.toISOString()}))
       GROUP BY r.id, r.version, r.pool_id, r.release_id, w.id, r.region_id, r.gpu_sku, r.gpu_count,

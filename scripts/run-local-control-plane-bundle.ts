@@ -16,6 +16,45 @@ if (process.env.ASTRA_ENV !== "local" && process.env.ASTRA_ENV !== "test") {
 }
 
 const bundleEnvironment = resolveLocalProviderCredentialEnvironment(process.env);
+// The host-run bundle reaches the Compose Redis cluster through mapped ports.
+// Redis advertises container IPs, so provide the client with a runtime map to
+// the corresponding loopback ports. Container deployments do not need this.
+if ((bundleEnvironment.ASTRA_ENV ?? "local") !== "production" && bundleEnvironment.REDIS_URL) {
+  const redisHost = new URL(bundleEnvironment.REDIS_URL).hostname;
+  if (["127.0.0.1", "localhost", "::1"].includes(redisHost) && !bundleEnvironment.REDIS_NODE_ADDRESS_MAP) {
+    const ports = [56379, 56381, 56382, 56383, 56384, 56385].map((fallback, index) =>
+      Number(process.env[`ASTRA_LOCAL_REDIS_NODE_${index + 1}_PORT`] ?? (index === 0 ? process.env.ASTRA_LOCAL_REDIS_PORT : fallback)),
+    );
+    const mapping: Record<string, { host: string; port: number }> = {};
+    for (let index = 0; index < ports.length; index += 1) {
+      const service = `redis-node-${index + 1}`;
+      const lookup = Bun.spawnSync([
+        "docker",
+        "compose",
+        "--env-file",
+        ".env.local",
+        "-p",
+        "astra-local",
+        "-f",
+        "deploy/compose/docker-compose.yml",
+        "ps",
+        "-q",
+        service,
+      ]);
+      if (lookup.exitCode !== 0) continue;
+      const containerId = new TextDecoder().decode(lookup.stdout).trim();
+      if (!containerId) continue;
+      const inspect = Bun.spawnSync(["docker", "inspect", "-f", "{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}", containerId]);
+      if (inspect.exitCode !== 0) continue;
+      const address = new TextDecoder().decode(inspect.stdout).trim();
+      if (address) mapping[`${address}:6379`] = { host: "127.0.0.1", port: ports[index] };
+    }
+    if (Object.keys(mapping).length > 0) {
+      bundleEnvironment.REDIS_NODE_ADDRESS_MAP = JSON.stringify(mapping);
+      bundleEnvironment.REDIS_MODE = "cluster";
+    }
+  }
+}
 const providerCredentialEncryptionKey = bundleEnvironment.PROVIDER_CREDENTIAL_ENCRYPTION_KEY;
 console.log(
   JSON.stringify({
@@ -67,6 +106,7 @@ const commands: ReadonlyArray<readonly [name: string, command: string[]]> = [
   ["provider-controller", ["bun", "run", "apps/provider-controller/src/main.ts"]],
   ["event-relay", ["bun", "run", "apps/event-relay/src/main.ts"]],
   ["file-sweeper", ["bun", "run", "apps/api/src/file-sweeper.ts"]],
+  ["worker-dispatcher", ["bun", "run", "apps/worker-dispatcher/src/main.ts"]],
 ];
 
 const children: ManagedProcess[] = commands.map(([name, command]) => ({
