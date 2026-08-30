@@ -16,6 +16,27 @@ const context = {
 };
 
 describe("Gongji resource operator", () => {
+  test("sends timestamp and version in token-only write mode", async () => {
+    let capturedHeaders: Headers | undefined;
+    const writes = new GongjiWriteTransport({
+      endpoint: "https://provider.invalid",
+      credentials: () => ({ token: "contract-token" }),
+      timeoutMilliseconds: 1_000,
+      breakerFailureThreshold: 2,
+      breakerCooldownMilliseconds: 10_000,
+      now: () => observedAt,
+      fetch: async (_input, init) => {
+        capturedHeaders = new Headers(init?.headers);
+        return Response.json({ code: "0000", message: "success", data: { task_id: 1 } });
+      },
+    });
+    await writes.post("/api/task/deployment/create", { task_name: "contract" }, context);
+    expect(capturedHeaders?.get("token")).toBe("contract-token");
+    expect(capturedHeaders?.get("timestamp")).toBe(String(observedAt.getTime()));
+    expect(capturedHeaders?.get("version")).toBe("1.0.0");
+    expect(capturedHeaders?.get("sign_str")).toBeNull();
+  });
+
   test("uses pinned image references and finds an existing deterministic task before replay", async () => {
     let existingTaskName: string | undefined;
     const readClient = new GongjiReadClient({

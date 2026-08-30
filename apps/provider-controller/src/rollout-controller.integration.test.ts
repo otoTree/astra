@@ -45,6 +45,7 @@ describe("RolloutController PostgreSQL contract", () => {
       readiness_timeout_seconds: 1800,
       readiness_stability_seconds: 60,
       progress_deadline_seconds: 7200,
+      skip_prewarm: false,
       pause_on_failure: true,
       maximum_failure_rate_basis_points: 500,
       maximum_duration_regression_basis_points: 2500,
@@ -122,6 +123,13 @@ describe("RolloutController PostgreSQL contract", () => {
         ) VALUES (
           ${ids.pool}, ${ids.project}, ${ids.sourceRelease}, ${provider}, ${ids.region}, 'rtx5090',
           'deployment', 'active', 1, 'test', ${startedAt.toISOString()}, ${startedAt.toISOString()}
+        )`;
+      await transaction`INSERT INTO pool_deployments (
+          pool_id, project_id, release_id, image_digest, accept_new_tasks, accept_existing_tasks,
+          version, updated_at, created_at
+        ) VALUES (
+          ${ids.pool}, ${ids.project}, ${ids.sourceRelease}, ${sourceDigest}, true, true,
+          1, ${startedAt.toISOString()}, ${startedAt.toISOString()}
         )`;
       await transaction`INSERT INTO replicas (
           id, pool_id, release_id, provider, provider_resource_id, region_id, gpu_sku, image_digest,
@@ -277,16 +285,17 @@ describe("RolloutController PostgreSQL contract", () => {
     await workerRepository.reportRolloutValidation(registered, report, canonicalHash(report));
     current = new Date(current.getTime() + 61000);
     expect((await controller.runOnce()).outcome).toBe("progressed");
-    const switched = await database.client`SELECT r.rollout_reserved, mr.accept_new_tasks,
-        source.accept_new_tasks AS source_accept_new, w.desired_state AS source_worker_desired
-      FROM replicas r JOIN model_releases mr ON mr.id=${ids.targetRelease}
+    const switched = await database.client`SELECT r.rollout_reserved, pd.release_id AS deployed_release_id,
+        pd.accept_new_tasks, source.accept_new_tasks AS source_accept_new, w.desired_state AS source_worker_desired
+      FROM replicas r JOIN pool_deployments pd ON pd.pool_id=${ids.pool}
       JOIN model_releases source ON source.id=${ids.sourceRelease}
       JOIN workers w ON w.id=${ids.sourceWorker}
       WHERE r.id=${String(step.target_replica_id)}`;
     expect(switched[0]).toMatchObject({
       rollout_reserved: false,
+      deployed_release_id: ids.targetRelease,
       accept_new_tasks: true,
-      source_accept_new: false,
+      source_accept_new: true,
       source_worker_desired: "drain",
     });
     const beforeDrain = await database.client`SELECT count(*)::int AS count FROM provider_operations
@@ -303,5 +312,47 @@ describe("RolloutController PostgreSQL contract", () => {
     expect((await controller.runOnce()).outcome).toBe("completed");
     const completed = await database.client`SELECT status FROM model_rollouts WHERE id=${ids.rollout}`;
     expect(completed[0]?.status).toBe("completed");
+
+    const skipTargetRelease = `release_skip_target_${suffix}`;
+    const skipTargetDigest = `sha256:${"3".repeat(64)}`;
+    const skipRollout = `rollout_skip_${suffix}`;
+    await database.client.begin(async (transaction) => {
+      await transaction`INSERT INTO model_releases (
+          id, project_id, model_id, alias, maturity, source_image, image_digest, workflow_hash,
+          manifest, manifest_digest, manifest_media_type, config_digest, status, version,
+          accept_new_tasks, accept_existing_tasks, created_by, created_at
+        ) VALUES (
+          ${skipTargetRelease}, ${ids.project}, ${ids.model}, ${`skip-target-${suffix}`}, 'candidate',
+          'registry.test/astra/skip-target:candidate', ${skipTargetDigest}, ${"d".repeat(64)},
+          ${JSON.stringify(manifest)}, ${skipTargetDigest}, 'application/vnd.oci.image.manifest.v1+json', ${skipTargetDigest},
+          'approved', 1, false, true, 'test', ${current.toISOString()}
+        )`;
+      await transaction`INSERT INTO model_rollouts (
+          id, project_id, pool_id, model_id, alias, provider, region_id, gpu_sku,
+          source_release_id, target_release_id, source_image_digest, target_image_digest,
+          direction, status, strategy, progress, spent_extra_cost_minor, currency, reason,
+          created_by, version, created_at, updated_at
+        ) VALUES (
+          ${skipRollout}, ${ids.project}, ${ids.pool}, ${ids.model}, ${`rollout-${suffix}`}, ${provider},
+          ${ids.region}, 'rtx5090', ${ids.targetRelease}, ${skipTargetRelease}, ${targetDigest}, ${skipTargetDigest},
+          'forward', 'pending', ${JSON.stringify({ ...strategy, skip_prewarm: true })},
+          '{"total_steps":1,"completed_steps":0}', 0, 'CNY', 'integration skip prewarm rollout', 'test', 1,
+          ${current.toISOString()}, ${current.toISOString()}
+        )`;
+    });
+    expect((await controller.runOnce()).outcome).toBe("progressed");
+    expect((await controller.runOnce()).outcome).toBe("waiting");
+    const skippedOperations = await database.client`SELECT operation_type FROM provider_operations
+      WHERE resource_id IN (
+        SELECT id FROM replicas WHERE rollout_id=${skipRollout}
+        UNION SELECT id FROM rollout_steps WHERE rollout_id=${skipRollout}
+      ) ORDER BY created_at`;
+    expect(skippedOperations.map((operation) => String(operation.operation_type))).toEqual(["provision"]);
+    expect((await reconciler.runOnce(10)).succeeded).toBe(1);
+    expect((await controller.runOnce()).outcome).toBe("waiting");
+    current = new Date(current.getTime() + (strategy.readiness_timeout_seconds + 1) * 1000);
+    expect((await controller.runOnce()).outcome).toBe("paused");
+    const paused = await database.client`SELECT status, pause_code FROM model_rollouts WHERE id=${skipRollout}`;
+    expect(paused[0]).toMatchObject({ status: "paused", pause_code: "worker_validation_timeout" });
   });
 });

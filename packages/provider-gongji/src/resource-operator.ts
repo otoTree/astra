@@ -54,10 +54,10 @@ export class GongjiWriteTransport {
         accept: "application/json",
         "content-type": "application/json",
         token: credentials.token,
+        timestamp: String(timestampMilliseconds),
+        version,
       };
       if (credentials.privateKeyPem) {
-        headers.timestamp = String(timestampMilliseconds);
-        headers.version = version;
         headers.sign_str = signGongjiRequest({
           path,
           version,
@@ -169,7 +169,17 @@ export class GongjiResourceOperator implements ProviderResourceOperator {
   ) {}
 
   async prewarmImage(
-    input: Readonly<{ imageDigest: string; imageReference?: string; region: string; gpuSku: string }>,
+    input: Readonly<{
+      imageDigest: string;
+      imageReference?: string;
+      region: string;
+      gpuSku: string;
+      gpuCount?: number;
+      comfyuiPort?: number;
+      remotePorts?: readonly number[];
+      healthChecks?: readonly Readonly<Record<string, unknown>>[];
+      command?: readonly string[];
+    }>,
     context: ProviderOperationContext,
   ): Promise<ProviderImageWarmup> {
     const name = operationName("prewarm", context.operationId);
@@ -180,11 +190,12 @@ export class GongjiResourceOperator implements ProviderResourceOperator {
         imageDigest: input.imageDigest,
         region: input.region,
         gpuSku: input.gpuSku,
+        gpuCount: input.gpuCount ?? 1,
         state: existing.state === "Running" ? "pulling" : existing.state === "Pending" ? "requested" : "ready",
       };
     }
     const imageReference = assertPinnedReference(input.imageDigest, input.imageReference);
-    const selection = await this.reads.selectResource(input.region, input.gpuSku, context);
+    const selection = await this.reads.selectResource(input.region, input.gpuSku, input.gpuCount ?? 1, context);
     const raw = await this.writes.post(
       paths.createWarmup,
       {
@@ -192,7 +203,19 @@ export class GongjiResourceOperator implements ProviderResourceOperator {
         resources: [resourceBody(selection)],
         scheduler_strategy: { mode: "Unrestricted" },
         points: 1,
-        services: [{ service_name: "astra-model", service_image: imageReference }],
+        services: [{
+          service_name: "astra-model",
+          service_image: imageReference,
+          ...((input.remotePorts ?? (input.comfyuiPort ? [input.comfyuiPort] : [])).length > 0
+            ? {
+                remote_ports: (input.remotePorts ?? (input.comfyuiPort ? [input.comfyuiPort] : [])).map(
+                  (service_port) => ({ service_port }),
+                ),
+              }
+            : {}),
+          ...(input.healthChecks ? { health_checks: input.healthChecks } : {}),
+          ...(input.command ? { command: input.command } : {}),
+        }],
       },
       context,
     );
@@ -201,6 +224,7 @@ export class GongjiResourceOperator implements ProviderResourceOperator {
       imageDigest: input.imageDigest,
       region: input.region,
       gpuSku: input.gpuSku,
+      gpuCount: input.gpuCount ?? 1,
       state: "requested",
     };
   }
@@ -211,7 +235,12 @@ export class GongjiResourceOperator implements ProviderResourceOperator {
       imageReference?: string;
       region: string;
       gpuSku: string;
+      gpuCount?: number;
       environment?: Readonly<Record<string, string>>;
+      comfyuiPort?: number;
+      remotePorts?: readonly number[];
+      healthChecks?: readonly Readonly<Record<string, unknown>>[];
+      command?: readonly string[];
     }>,
     context: ProviderOperationContext,
   ): Promise<ProviderReplica> {
@@ -223,12 +252,14 @@ export class GongjiResourceOperator implements ProviderResourceOperator {
         provider: "gongji",
         region: input.region,
         gpuSku: input.gpuSku,
+        gpuCount: input.gpuCount ?? 1,
         imageDigest: input.imageDigest,
+        endpoints: existing.endpoints ?? [],
         state: replicaState(existing.state),
       };
     }
     const imageReference = assertPinnedReference(input.imageDigest, input.imageReference);
-    const selection = await this.reads.selectResource(input.region, input.gpuSku, context);
+    const selection = await this.reads.selectResource(input.region, input.gpuSku, input.gpuCount ?? 1, context);
     const raw = await this.writes.post(
       paths.createDeployment,
       {
@@ -242,6 +273,15 @@ export class GongjiResourceOperator implements ProviderResourceOperator {
             service_name: "astra-model",
             service_image: imageReference,
             resource_weight: { cpu_weight: 1, mem_weight: 1, gpu_weight: 1 },
+            ...((input.remotePorts ?? (input.comfyuiPort ? [input.comfyuiPort, 3000] : [])).length > 0
+              ? {
+                  remote_ports: (input.remotePorts ?? (input.comfyuiPort ? [input.comfyuiPort, 3000] : [])).map(
+                    (service_port) => ({ service_port }),
+                  ),
+                }
+              : {}),
+            ...(input.healthChecks ? { health_checks: input.healthChecks } : {}),
+            ...(input.command ? { command: input.command } : {}),
             ...(input.environment
               ? {
                   env: Object.entries(input.environment)
@@ -259,6 +299,7 @@ export class GongjiResourceOperator implements ProviderResourceOperator {
       provider: "gongji",
       region: input.region,
       gpuSku: input.gpuSku,
+      gpuCount: input.gpuCount ?? 1,
       imageDigest: input.imageDigest,
       state: "provisioning",
     };

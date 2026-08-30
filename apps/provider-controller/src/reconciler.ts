@@ -51,7 +51,10 @@ export class ProviderOperationReconciler {
             ...(claim.payload.image_reference ? { imageReference: claim.payload.image_reference } : {}),
             region: claim.payload.region as string,
             gpuSku: claim.payload.gpu_sku as string,
+            gpuCount: Number(claim.payload.gpu_count ?? 1),
             ...(claim.payload.environment ? { environment: claim.payload.environment } : {}),
+            ...(claim.payload.comfyui_port ? { comfyuiPort: Number(claim.payload.comfyui_port) } : {}),
+            ...(Array.isArray(claim.payload.remote_ports) ? { remotePorts: claim.payload.remote_ports.map(Number) } : {}),
           },
           context,
         );
@@ -69,14 +72,17 @@ export class ProviderOperationReconciler {
             ...(claim.payload.image_reference ? { imageReference: claim.payload.image_reference } : {}),
             region: claim.payload.region as string,
             gpuSku: claim.payload.gpu_sku as string,
+            gpuCount: Number(claim.payload.gpu_count ?? 1),
             ...(claim.payload.environment ? { environment: claim.payload.environment } : {}),
+            ...(claim.payload.comfyui_port ? { comfyuiPort: Number(claim.payload.comfyui_port) } : {}),
+            ...(Array.isArray(claim.payload.remote_ports) ? { remotePorts: claim.payload.remote_ports.map(Number) } : {}),
           },
           context,
         );
         const persisted = await this.repository.succeed(claim, {
           providerResourceId: value.id,
           providerState: value.state,
-          response: { resource_id: value.id, state: value.state },
+          response: { resource_id: value.id, state: value.state, endpoints: value.endpoints ?? [] },
         });
         return persisted ? "succeeded" : "staleLeases";
       }

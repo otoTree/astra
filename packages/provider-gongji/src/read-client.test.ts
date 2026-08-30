@@ -9,6 +9,43 @@ import { gongjiSigningInput, signGongjiRequest } from "./signing.ts";
 const fixture = async (name: string): Promise<unknown> =>
   Bun.file(new URL(`../fixtures/documented/${name}.json`, import.meta.url)).json();
 
+const resourceShape = (
+  gpuCount: number,
+  cpuPerGpu: number,
+  inventory: number,
+  mark = `mark-${gpuCount}-${cpuPerGpu}`,
+): Record<string, unknown> => ({
+  device_name: gpuCount === 1 ? "5090" : `5090 x ${gpuCount}`,
+  regions: [
+    {
+      region: "region-a",
+      region_name: "Region A",
+      mark: {
+        resource: {
+          device_name: gpuCount === 1 ? "5090" : `5090 x ${gpuCount}`,
+          region: "region-a",
+          gpu_name: "5090",
+          gpu_count: gpuCount,
+          gpu_memory: 32_600 * gpuCount,
+          memory: 64_512 * gpuCount,
+          cpu_cores: cpuPerGpu * gpuCount,
+        },
+        mark,
+      },
+      price: 903 * gpuCount,
+      discount_price: 903 * gpuCount,
+      inventory,
+    },
+  ],
+  gpu_name: "5090",
+  gpu_memory: 32_600 * gpuCount,
+  gpu_count: gpuCount,
+  memory: 64_512 * gpuCount,
+  cpu_cores: cpuPerGpu * gpuCount,
+  disk_size: 81_920,
+  disk_type: "HDD",
+});
+
 const observedAt = new Date("2026-08-22T00:00:00.000Z");
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
@@ -43,7 +80,8 @@ describe("Gongji read transport", () => {
   test("decodes resource units and quarantines undocumented fields and states", async () => {
     const resource = decodeResources("/resources", await fixture("resources"), observedAt);
     expect(resource.offers[0]?.gpuMemoryBytes).toBe(32 * 1024 * 1024 * 1024);
-    expect(resource.offers[0]?.pricePerGpuHourMinor).toBe(300);
+    expect(resource.offers[0]?.gpuCount).toBe(1);
+    expect(resource.offers[0]?.pricePerGpuHourMinor).toBe(108);
     expect(resource.page.quarantineReasons).toEqual([]);
 
     const deployment = (await fixture("deployments")) as Record<string, unknown>;
@@ -55,6 +93,61 @@ describe("Gongji read transport", () => {
     const decoded = decodeTaskList("deployment", "/deployments", deployment, observedAt);
     expect(decoded.quarantineReasons).toContain("unknown_state:deployment:FutureState");
     expect(decoded.quarantineReasons).toContain("unknown_field:deployment.results[0].future_field");
+  });
+
+  test("deduplicates card-size views while adding independent hardware families", () => {
+    const resource = decodeResources(
+      "/resources",
+      {
+        code: "0000",
+        message: "success",
+        data: {
+          count: 4,
+          results: [
+            resourceShape(2, 16, 9),
+            resourceShape(1, 16, 20),
+            resourceShape(2, 26, 3),
+            resourceShape(1, 26, 8),
+          ],
+        },
+      },
+      observedAt,
+    );
+    expect(resource.offers).toHaveLength(2);
+    expect(resource.offers).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ gpuCount: 1, availableReplicas: 28 }),
+        expect.objectContaining({ gpuCount: 2, availableReplicas: 12 }),
+      ]),
+    );
+    expect(resource.page.objects).toHaveLength(2);
+    expect(resource.page.quarantineReasons).toEqual([]);
+  });
+
+  test("keeps one, two, four and eight GPU machine shapes independently selectable", () => {
+    const resource = decodeResources(
+      "/resources",
+      {
+        code: "0000",
+        message: "success",
+        data: {
+          count: 4,
+          results: [
+            resourceShape(1, 16, 10),
+            resourceShape(2, 16, 5),
+            resourceShape(4, 16, 2),
+            resourceShape(8, 16, 1),
+          ],
+        },
+      },
+      observedAt,
+    );
+    expect(resource.offers.map((offer) => offer.gpuCount ?? 1).sort((left, right) => left - right)).toEqual([
+      1, 2, 4, 8,
+    ]);
+    expect(resource.offers.map((offer) => offer.availableReplicas).sort((left, right) => left - right)).toEqual([
+      1, 2, 5, 10,
+    ]);
   });
 
   test("redacts credentials, repository secrets and URL-bearing values recursively", () => {
@@ -206,5 +299,70 @@ describe("Gongji read transport", () => {
     expect(capturedHeaders?.get("sign_str")).toBeNull();
     expect(capturedHeaders?.get("timestamp")).toBe(String(observedAt.getTime()));
     expect(capturedHeaders?.get("version")).toBe("1.0.0");
+  });
+
+  test("selects an in-stock one-GPU resource instead of the first multi-GPU shape", async () => {
+    const client = new GongjiReadClient({
+      endpoint: "https://provider.invalid",
+      credentials: () => ({ token: "contract-token" }),
+      timeoutMilliseconds: 1_000,
+      maximumRetries: 0,
+      breakerFailureThreshold: 2,
+      breakerCooldownMilliseconds: 10_000,
+      pageSize: 100,
+      maximumPages: 1,
+      now: () => observedAt,
+      fetch: async () =>
+        Response.json({
+          code: "0000",
+          message: "success",
+          data: {
+            count: 4,
+            results: [
+              resourceShape(8, 16, 50, "eight-card"),
+              resourceShape(1, 16, 0, "empty"),
+              resourceShape(1, 26, 8, "small-family"),
+              resourceShape(1, 16, 444, "large-family"),
+            ],
+          },
+        }),
+    });
+    const selected = await client.selectResource("region-a", "5090", {
+      operationId: "operation-selection",
+      requestId: "request-selection",
+      deadlineAt: new Date(observedAt.getTime() + 60_000),
+    });
+    expect(selected.mark).toBe("large-family");
+    expect(selected.availableInstances).toBe(444);
+    expect(selected.resource.gpu_count).toBe(1);
+  });
+
+  test("maps normalized Gongji region IDs back to supplier region tags", async () => {
+    const client = new GongjiReadClient({
+      endpoint: "https://provider.invalid",
+      credentials: () => ({ token: "contract-token" }),
+      timeoutMilliseconds: 1_000,
+      maximumRetries: 0,
+      breakerFailureThreshold: 2,
+      breakerCooldownMilliseconds: 10_000,
+      pageSize: 100,
+      maximumPages: 1,
+      now: () => observedAt,
+      fetch: async () =>
+        Response.json({
+          code: "0000",
+          message: "success",
+          data: {
+            count: 1,
+            results: [resourceShape(1, 16, 8, "single-family")],
+          },
+        }),
+    });
+    const selected = await client.selectResource("gongji:region-a", "5090", {
+      operationId: "operation-normalized-region",
+      requestId: "request-normalized-region",
+      deadlineAt: new Date(observedAt.getTime() + 60_000),
+    });
+    expect(selected.mark).toBe("single-family");
   });
 });

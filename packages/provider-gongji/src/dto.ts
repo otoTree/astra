@@ -11,6 +11,26 @@ import { payloadSha256, redactProviderPayload } from "./redaction.ts";
 
 type JsonObject = Record<string, unknown>;
 
+export const parseGongjiRemotePorts = (value: unknown): readonly import("@astra/provider-core").ProviderEndpoint[] => {
+  if (!Array.isArray(value)) return [];
+  const endpoints: import("@astra/provider-core").ProviderEndpoint[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const item = entry as JsonObject;
+    const rawUrl = typeof item.url === "string" ? item.url : undefined;
+    const servicePort = Number(item.service_port);
+    if (!rawUrl || !Number.isInteger(servicePort) || servicePort < 1 || servicePort > 65535) continue;
+    try {
+      const url = new URL(rawUrl);
+      if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) continue;
+      const scheme = url.protocol === "https:" ? "https" : url.protocol === "http:" ? "http" : undefined;
+      if (!scheme) continue;
+      endpoints.push({ scheme, host: url.hostname, port: servicePort, baseUrl: `${scheme}://${url.hostname}:${url.port || (scheme === "https" ? 443 : 80)}`, source: "provider_remote_port" });
+    } catch {}
+  }
+  return endpoints;
+};
+
 const object = (value: unknown, code: ProviderErrorCode = "invalid_provider_response"): JsonObject => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new ProviderError(code, false);
   return value as JsonObject;
@@ -41,7 +61,10 @@ export const decodeGongjiEnvelope = (value: unknown): Readonly<{ data: JsonObjec
   const envelope = object(value);
   if (text(envelope.code) !== "0000") throw new ProviderError("provider_unavailable", true);
   const data = object(envelope.data);
-  return { data, quarantineReasons: unknownKeys(envelope, envelopeFields, "envelope") };
+  return {
+    data,
+    quarantineReasons: unknownKeys(envelope, envelopeFields, "envelope"),
+  };
 };
 
 const page = (
@@ -75,6 +98,12 @@ const taskFields: Record<"deployment" | "batch_job" | "image_prewarm", ReadonlyS
     "billing_value",
     "resources",
     "services",
+    "create_time",
+    "development_support",
+    "forecast_value",
+    "remote_ports",
+    "task_schedules",
+    "task_tags",
   ]),
   batch_job: new Set([
     "task_id",
@@ -144,6 +173,14 @@ export const decodeTaskList = (
     if (!providerId) reasons.push(`missing_field:${kind}.results[${index}].task_id`);
     if (!state || !commonTaskStates.has(state)) reasons.push(`unknown_state:${kind}:${state ?? "missing"}`);
     const identity = resourceIdentity(item);
+    const servicePorts = Array.isArray(item.services)
+      ? item.services.flatMap((service) =>
+          service && typeof service === "object" && !Array.isArray(service)
+            ? parseGongjiRemotePorts((service as JsonObject).remote_ports)
+            : [],
+        )
+      : [];
+    const endpoints = parseGongjiRemotePorts(item.remote_ports);
     return {
       kind,
       providerId: providerId ?? `invalid-${index}`,
@@ -151,6 +188,7 @@ export const decodeTaskList = (
       ...(identity.region ? { region: identity.region } : {}),
       ...(identity.gpuSku ? { gpuSku: identity.gpuSku } : {}),
       observedAt,
+      endpoints: endpoints.length > 0 ? endpoints : servicePorts,
       attributes: {
         name: text(item.task_name) ?? null,
         requested_replicas: number(item.points) ?? null,
@@ -227,19 +265,61 @@ const resourceResultFields = new Set([
   "cpu_cores",
   "disk_size",
   "disk_type",
+  "region_map",
 ]);
-const resourceRegionFields = new Set(["region", "region_name", "mark", "price", "discount_price", "inventory"]);
+const resourceRegionFields = new Set([
+  "region",
+  "region_name",
+  "mark",
+  "price",
+  "discount_price",
+  "inventory",
+  "support",
+]);
+
+type NormalizedResourceFamily = Readonly<{
+  region: string;
+  regionName?: string;
+  gpuSku: string;
+  gpuCount: number;
+  gpuMemoryBytes: number;
+  availableReplicas: number;
+  pricePerGpuHourMinor: number;
+  observedAt: Date;
+}>;
+
+const perGpuValue = (value: unknown, gpuCount: number): number => Math.max(0, number(value) ?? 0) / gpuCount;
+
+const resourceFamilyKey = (item: JsonObject, region: string, gpuSku: string, gpuCount: number): string =>
+  [
+    region,
+    gpuSku,
+    gpuCount,
+    perGpuValue(item.gpu_memory, gpuCount),
+    perGpuValue(item.cpu_cores, gpuCount),
+    perGpuValue(item.memory, gpuCount),
+    text(item.disk_type) ?? "",
+    number(item.disk_size) ?? 0,
+  ].join(":");
+
+// Gongji prices are millionths of CNY per second for the complete machine
+// shape. Astra stores minor currency units (fen) per GPU hour.
+const pricePerGpuHourMinor = (machinePrice: number, gpuCount: number): number =>
+  Math.max(0, Math.round((machinePrice * 3_600) / gpuCount / 10_000));
 
 export const decodeResources = (
   endpoint: string,
   raw: unknown,
   observedAt: Date,
-): Readonly<{ regions: ProviderRegion[]; offers: ProviderCapacityOffer[]; page: ProviderObservationPage }> => {
+): Readonly<{
+  regions: ProviderRegion[];
+  offers: ProviderCapacityOffer[];
+  page: ProviderObservationPage;
+}> => {
   const decoded = decodeGongjiEnvelope(raw);
   const reasons = [...decoded.quarantineReasons, ...unknownKeys(decoded.data, listFields, "resource.data")];
   const regions = new Map<string, ProviderRegion>();
-  const offers: ProviderCapacityOffer[] = [];
-  const objects: ProviderObservedObject[] = [];
+  const families = new Map<string, NormalizedResourceFamily>();
   array(decoded.data.results).forEach((entry, index) => {
     const item = object(entry);
     reasons.push(...unknownKeys(item, resourceResultFields, `resource.results[${index}]`));
@@ -259,33 +339,82 @@ export const decodeResources = (
         return;
       }
       regions.set(region, { id: region, healthy: true, allowed: true });
-      const offer: ProviderCapacityOffer = {
+      const gpuCount = Math.max(1, Math.trunc(number(item.gpu_count) ?? 1));
+      const familyKey = resourceFamilyKey(item, region, gpuSku ?? "unknown", gpuCount);
+      const existing = families.get(familyKey);
+      const regionName = text(providerRegion.region_name);
+      const family = {
         region,
         gpuSku: gpuSku ?? "unknown",
-        gpuMemoryBytes: Math.max(0, Math.trunc(gpuMemoryMib ?? 0)) * 1024 * 1024,
+        gpuCount,
+        gpuMemoryBytes: Math.max(0, Math.trunc(perGpuValue(gpuMemoryMib, gpuCount))) * 1024 * 1024,
         availableReplicas: Math.max(0, Math.trunc(inventory)),
-        pricePerGpuHourMinor: Math.max(0, Math.trunc(price)),
-        currency: "CNY",
+        pricePerGpuHourMinor: pricePerGpuHourMinor(price, gpuCount),
         observedAt,
-      };
-      offers.push(offer);
-      objects.push({
-        kind: "resource",
-        providerId: `${region}:${offer.gpuSku}`,
-        region,
-        gpuSku: offer.gpuSku,
-        observedAt,
-        attributes: {
-          gpu_memory_bytes: offer.gpuMemoryBytes,
-          available_replicas: offer.availableReplicas,
-          price_per_gpu_hour_minor: offer.pricePerGpuHourMinor,
-          currency: offer.currency,
-          region_name: text(providerRegion.region_name) ?? null,
-        },
-      });
+        ...(regionName ? { regionName } : {}),
+      } satisfies NormalizedResourceFamily;
+      if (!existing) families.set(familyKey, family);
+      else {
+        families.set(familyKey, {
+          ...existing,
+          availableReplicas: Math.max(existing.availableReplicas, family.availableReplicas),
+          gpuMemoryBytes: Math.max(existing.gpuMemoryBytes, family.gpuMemoryBytes),
+          pricePerGpuHourMinor: Math.min(existing.pricePerGpuHourMinor, family.pricePerGpuHourMinor),
+          ...((existing.regionName ?? family.regionName)
+            ? { regionName: existing.regionName ?? family.regionName }
+            : {}),
+        });
+      }
     });
   });
-  return { regions: [...regions.values()], offers, page: page("resource", endpoint, raw, objects, reasons) };
+  const offersByKey = new Map<string, ProviderCapacityOffer & Readonly<{ regionName?: string }>>();
+  for (const family of families.values()) {
+    const key = `${family.region}:${family.gpuSku}:${family.gpuCount}`;
+    const existing = offersByKey.get(key);
+    const offer = {
+      region: family.region,
+      gpuSku: family.gpuSku,
+      gpuCount: family.gpuCount,
+      gpuMemoryBytes: family.gpuMemoryBytes,
+      availableReplicas: family.availableReplicas,
+      pricePerGpuHourMinor: family.pricePerGpuHourMinor,
+      currency: "CNY",
+      observedAt,
+      ...(family.regionName ? { regionName: family.regionName } : {}),
+    } satisfies ProviderCapacityOffer & Readonly<{ regionName?: string }>;
+    if (!existing) offersByKey.set(key, offer);
+    else {
+      offersByKey.set(key, {
+        ...existing,
+        // Different CPU/RAM families with the same GPU count are independent
+        // provider offers. Card-count shapes remain separate keys.
+        availableReplicas: existing.availableReplicas + offer.availableReplicas,
+        gpuMemoryBytes: Math.max(existing.gpuMemoryBytes, offer.gpuMemoryBytes),
+        pricePerGpuHourMinor: Math.min(existing.pricePerGpuHourMinor, offer.pricePerGpuHourMinor),
+      });
+    }
+  }
+  const offers = [...offersByKey.values()].map(({ regionName: _regionName, ...offer }) => offer);
+  const objects: ProviderObservedObject[] = [...offersByKey.values()].map((offer) => ({
+    kind: "resource",
+    providerId: `resource:${offer.region}:${offer.gpuSku}:${offer.gpuCount}`,
+    region: offer.region,
+    gpuSku: offer.gpuSku,
+    observedAt,
+    attributes: {
+      gpu_memory_bytes: offer.gpuMemoryBytes,
+      gpu_count: offer.gpuCount ?? 1,
+      available_replicas: offer.availableReplicas,
+      price_per_gpu_hour_minor: offer.pricePerGpuHourMinor,
+      currency: offer.currency,
+      region_name: offer.regionName ?? null,
+    },
+  }));
+  return {
+    regions: [...regions.values()],
+    offers,
+    page: page("resource", endpoint, raw, objects, reasons),
+  };
 };
 
 export const decodeWarmupRegions = (endpoint: string, raw: unknown, observedAt: Date): ProviderObservationPage => {

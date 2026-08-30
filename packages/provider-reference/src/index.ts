@@ -34,11 +34,18 @@ export class ReferenceProviderOperator implements ProviderResourceOperator {
   }
 
   async prewarmImage(
-    input: Readonly<{ imageDigest: string; imageReference?: string; region: string; gpuSku: string }>,
+    input: Readonly<{
+      imageDigest: string;
+      imageReference?: string;
+      region: string;
+      gpuSku: string;
+      gpuCount?: number;
+    }>,
     context: ProviderOperationContext,
   ): Promise<ProviderImageWarmup> {
     this.ensureDeadline(context);
-    const id = this.operationResource(context.operationId, input, "warmup");
+    const normalizedInput = { ...input, gpuCount: input.gpuCount ?? 1 };
+    const id = this.operationResource(context.operationId, normalizedInput, "warmup");
     const existing = this.warmups.get(id);
     if (existing) return existing;
     const value: ProviderImageWarmup = {
@@ -46,6 +53,7 @@ export class ReferenceProviderOperator implements ProviderResourceOperator {
       imageDigest: input.imageDigest,
       region: input.region,
       gpuSku: input.gpuSku,
+      gpuCount: input.gpuCount ?? 1,
       state: "ready",
     };
     this.warmups.set(id, value);
@@ -58,12 +66,14 @@ export class ReferenceProviderOperator implements ProviderResourceOperator {
       imageReference?: string;
       region: string;
       gpuSku: string;
+      gpuCount?: number;
       environment?: Readonly<Record<string, string>>;
     }>,
     context: ProviderOperationContext,
   ): Promise<ProviderReplica> {
     this.ensureDeadline(context);
-    const id = this.operationResource(context.operationId, input, "instance");
+    const normalizedInput = { ...input, gpuCount: input.gpuCount ?? 1 };
+    const id = this.operationResource(context.operationId, normalizedInput, "instance");
     const existing = this.replicas.get(id);
     if (existing) return existing;
     const value: ProviderReplica = {
@@ -72,6 +82,7 @@ export class ReferenceProviderOperator implements ProviderResourceOperator {
       imageDigest: input.imageDigest,
       region: input.region,
       gpuSku: input.gpuSku,
+      gpuCount: input.gpuCount ?? 1,
       state: "ready",
     };
     this.replicas.set(id, value);

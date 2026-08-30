@@ -28,6 +28,7 @@ export class ReferenceProviderObservationReader implements ProviderObservationRe
           {
             region: "region_local",
             gpuSku: "reference-gpu",
+            gpuCount: 1,
             gpuMemoryBytes: 32 * 1024 * 1024 * 1024,
             availableReplicas: 20,
             pricePerGpuHourMinor: 300,
@@ -49,6 +50,7 @@ export class ReferenceProviderObservationReader implements ProviderObservationRe
               observedAt,
               attributes: {
                 gpu_memory_bytes: 32 * 1024 * 1024 * 1024,
+                gpu_count: 1,
                 available_replicas: 20,
                 price_per_gpu_hour_minor: 300,
                 currency: "CNY",

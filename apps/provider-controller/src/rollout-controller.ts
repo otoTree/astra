@@ -1,6 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
-import type postgres from "postgres";
 import type { ProviderOperationRepository } from "@astra/database";
+import type postgres from "postgres";
 
 type SqlClient = ReturnType<typeof postgres>;
 
@@ -11,6 +11,7 @@ type Strategy = Readonly<{
   readiness_timeout_seconds: number;
   readiness_stability_seconds: number;
   progress_deadline_seconds: number;
+  skip_prewarm?: boolean;
   pause_on_failure: boolean;
   maximum_extra_cost_minor: number;
   currency: string;
@@ -26,6 +27,7 @@ type RolloutRow = Readonly<
     provider: string;
     region_id: string;
     gpu_sku: string;
+    gpu_count: number;
     source_release_id: string;
     target_release_id: string;
     source_image_digest: string;
@@ -62,6 +64,21 @@ const runtimeEnvironment = (manifest: unknown): Readonly<Record<string, string>>
   );
 };
 
+const directComfyuiRuntimeEnvironment = (
+  manifest: unknown,
+  dispatchMode: string,
+): Readonly<Record<string, string>> => {
+  const environment = runtimeEnvironment(manifest);
+  if (dispatchMode !== "direct_comfyui") return environment;
+  // The H3 ComfyUI image starts its server from CMD. Keep this default at the
+  // control-plane boundary so an old or hand-created Release cannot launch
+  // without the public listener and permissive CORS required by the lab pool.
+  return {
+    ...environment,
+    CMD: 'python main.py --listen 0.0.0.0 --enable-cors-header "*"',
+  };
+};
+
 export class RolloutController {
   private readonly controllerId = `rollout_controller_${Bun.randomUUIDv7()}`;
 
@@ -91,10 +108,16 @@ export class RolloutController {
     try {
       const rows = await this.sql`SELECT r.*, target.source_image AS target_source_image,
             target.manifest AS target_manifest, source.source_image AS source_source_image,
-            source.manifest AS source_manifest
+            source.manifest AS source_manifest, target.dispatch_mode AS target_dispatch_mode,
+            target.comfyui_port AS target_comfyui_port, source.dispatch_mode AS source_dispatch_mode,
+            source.comfyui_port AS source_comfyui_port,
+            (SELECT i.gpu_memory_bytes FROM provider_inventory i
+              WHERE i.provider=r.provider AND i.region_id=r.region_id AND i.gpu_sku=r.gpu_sku
+                AND i.gpu_count=r.gpu_count
+              ORDER BY i.observed_at DESC LIMIT 1) AS pool_gpu_memory_bytes
           FROM model_rollouts r
           JOIN model_releases target ON target.id=r.target_release_id
-          JOIN model_releases source ON source.id=r.source_release_id
+          LEFT JOIN model_releases source ON source.id=r.source_release_id
           WHERE r.id=${rolloutId} AND r.controller_lease_owner=${this.controllerId}`;
       const row = rows[0] as RolloutRow | undefined;
       return row ? await this.reconcile(row) : { outcome: "idle" };
@@ -112,19 +135,32 @@ export class RolloutController {
     sourceImage: string;
     gpuMemoryBytes: number;
     runtimeEnvironment: Readonly<Record<string, string>>;
+    dispatchMode: string;
+    comfyuiPort?: number | undefined;
+    remotePorts?: number[] | undefined;
   }> {
     return row.direction === "forward"
       ? {
           releaseId: String(row.target_release_id),
           imageDigest: String(row.target_image_digest),
-          sourceReleaseId: String(row.source_release_id),
+          sourceReleaseId: row.source_release_id ? String(row.source_release_id) : "",
           sourceImageDigest: String(row.source_image_digest),
           sourceImage: String(row.target_source_image),
           gpuMemoryBytes: Number(
             ((row.target_manifest as Record<string, unknown>)?.resource_requirements as Record<string, unknown>)
-              ?.gpu_memory_bytes ?? 1,
+              ?.gpu_memory_bytes ??
+              row.pool_gpu_memory_bytes ??
+              1,
           ),
-          runtimeEnvironment: runtimeEnvironment(row.target_manifest),
+          dispatchMode: String(row.target_dispatch_mode ?? "worker_agent"),
+          runtimeEnvironment: directComfyuiRuntimeEnvironment(
+            row.target_manifest,
+            String(row.target_dispatch_mode ?? "worker_agent"),
+          ),
+          comfyuiPort: row.target_comfyui_port == null ? undefined : Number(row.target_comfyui_port),
+          remotePorts: Array.isArray((row.target_manifest as Record<string, unknown>)?.remote_ports)
+            ? ((row.target_manifest as Record<string, unknown>).remote_ports as unknown[]).map(Number)
+            : undefined,
         }
       : {
           releaseId: String(row.source_release_id),
@@ -134,9 +170,19 @@ export class RolloutController {
           sourceImage: String(row.source_source_image),
           gpuMemoryBytes: Number(
             ((row.source_manifest as Record<string, unknown>)?.resource_requirements as Record<string, unknown>)
-              ?.gpu_memory_bytes ?? 1,
+              ?.gpu_memory_bytes ??
+              row.pool_gpu_memory_bytes ??
+              1,
           ),
-          runtimeEnvironment: runtimeEnvironment(row.source_manifest),
+          dispatchMode: String(row.source_dispatch_mode ?? "worker_agent"),
+          runtimeEnvironment: directComfyuiRuntimeEnvironment(
+            row.source_manifest,
+            String(row.source_dispatch_mode ?? "worker_agent"),
+          ),
+          comfyuiPort: row.source_comfyui_port == null ? undefined : Number(row.source_comfyui_port),
+          remotePorts: Array.isArray((row.source_manifest as Record<string, unknown>)?.remote_ports)
+            ? ((row.source_manifest as Record<string, unknown>).remote_ports as unknown[]).map(Number)
+            : undefined,
         };
   }
 
@@ -165,12 +211,14 @@ export class RolloutController {
       WHERE rollout_id=${row.id} AND direction=${row.direction} ORDER BY ordinal, id`;
     let step = steps.find((item) => item.status !== "completed");
     if (!step) {
-      const source = await this.sql`SELECT r.id FROM replicas r
-        WHERE r.pool_id=${row.pool_id} AND r.release_id=${desired.sourceReleaseId}
-          AND r.observed_state<>'terminated'
-          AND NOT EXISTS (SELECT 1 FROM rollout_steps rs WHERE rs.rollout_id=${row.id}
-            AND rs.direction=${row.direction} AND rs.source_replica_id=r.id)
-        ORDER BY r.created_at, r.id LIMIT 1`;
+      const source = desired.sourceReleaseId && desired.sourceReleaseId !== desired.releaseId
+        ? await this.sql`SELECT r.id FROM replicas r
+            WHERE r.pool_id=${row.pool_id} AND r.release_id=${desired.sourceReleaseId}
+              AND r.observed_state<>'terminated'
+              AND NOT EXISTS (SELECT 1 FROM rollout_steps rs WHERE rs.rollout_id=${row.id}
+                AND rs.direction=${row.direction} AND rs.source_replica_id=r.id)
+            ORDER BY r.created_at, r.id LIMIT 1`
+        : [];
       if (!source[0] && steps.length > 0) {
         await this.complete(row, desired.releaseId, desired.sourceReleaseId);
         return { outcome: "completed", rolloutId: row.id };
@@ -180,30 +228,41 @@ export class RolloutController {
 
     const stepId = String(step.id);
     const replicaId = String(step.target_replica_id);
-    const prewarm = await this.sql`SELECT * FROM provider_operations
-      WHERE operation_key=${`rollout:${row.id}:${row.direction}:${String(step.ordinal)}:prewarm`}`;
-    if (!prewarm[0]) {
-      const operation = await this.operations.enqueue({
-        projectId: row.project_id,
-        provider: row.provider,
-        operationKey: `rollout:${row.id}:${row.direction}:${String(step.ordinal)}:prewarm`,
-        operationType: "prewarm",
-        resourceType: "rollout_step",
-        resourceId: stepId,
-        payload: {
-          image_digest: desired.imageDigest,
-          image_reference: pinnedReference(desired.sourceImage, desired.imageDigest),
-          region: row.region_id,
-          gpu_sku: row.gpu_sku,
-        },
-        maximumAttempts: 8,
-      });
-      await this.sql`UPDATE rollout_steps SET prewarm_operation_id=${operation.id}, status='provisioning',
-        version=version+1, updated_at=${timestamp.toISOString()} WHERE id=${stepId} AND status='pending'`;
-      return { outcome: "progressed", rolloutId: row.id };
+    if (row.strategy.skip_prewarm !== true) {
+      const prewarm = await this.sql`SELECT * FROM provider_operations
+        WHERE operation_key=${`rollout:${row.id}:${row.direction}:${String(step.ordinal)}:prewarm`}`;
+      if (!prewarm[0]) {
+        const operation = await this.operations.enqueue({
+          projectId: row.project_id,
+          provider: row.provider,
+          operationKey: `rollout:${row.id}:${row.direction}:${String(step.ordinal)}:prewarm`,
+          operationType: "prewarm",
+          resourceType: "rollout_step",
+          resourceId: stepId,
+          payload: {
+            image_digest: desired.imageDigest,
+            image_reference: pinnedReference(desired.sourceImage, desired.imageDigest),
+            region: row.region_id,
+            gpu_sku: row.gpu_sku,
+            gpu_count: row.gpu_count,
+            ...(desired.comfyuiPort ? { comfyui_port: desired.comfyuiPort } : {}),
+            ...(desired.remotePorts ? { remote_ports: desired.remotePorts } : {}),
+          },
+          maximumAttempts: 8,
+        });
+        await this.sql`UPDATE rollout_steps SET prewarm_operation_id=${operation.id}, status='provisioning',
+          version=version+1, updated_at=${timestamp.toISOString()} WHERE id=${stepId} AND status='pending'`;
+        return { outcome: "progressed", rolloutId: row.id };
+      }
+      // Direct ComfyUI experiments use the endpoint as the readiness gate. A
+      // provider-side image prewarm failure must not block provisioning when
+      // the experiment explicitly allows skipping prewarm.
+      if (prewarm[0].status === "failed") {
+        const allowDirectSkip = desired.dispatchMode === "direct_comfyui" && process.env.ASTRA_LOCAL_ALLOW_DIRECT_SKIP_PREWARM === "true";
+        if (!allowDirectSkip) return this.pauseResult(row, "image_prewarm_failed");
+      }
+      if (prewarm[0].status !== "succeeded") return { outcome: "waiting", rolloutId: row.id, reason: "image_prewarm" };
     }
-    if (prewarm[0].status === "failed") return this.pauseResult(row, "image_prewarm_failed");
-    if (prewarm[0].status !== "succeeded") return { outcome: "waiting", rolloutId: row.id, reason: "image_prewarm" };
 
     const provisionKey = `rollout:${row.id}:${row.direction}:${String(step.ordinal)}:provision`;
     const provision = await this.sql`SELECT * FROM provider_operations WHERE operation_key=${provisionKey}`;
@@ -229,6 +288,9 @@ export class RolloutController {
           image_reference: pinnedReference(desired.sourceImage, desired.imageDigest),
           region: row.region_id,
           gpu_sku: row.gpu_sku,
+          gpu_count: row.gpu_count,
+          ...(desired.comfyuiPort ? { comfyui_port: desired.comfyuiPort } : {}),
+          ...(desired.remotePorts ? { remote_ports: desired.remotePorts } : {}),
         },
         maximumAttempts: 8,
         secretEnvironment: bootstrap.environment,
@@ -239,9 +301,76 @@ export class RolloutController {
     if (provision[0].status === "failed") return this.pauseResult(row, "replica_provision_failed");
     if (provision[0].status !== "succeeded") return { outcome: "waiting", rolloutId: row.id, reason: "provisioning" };
 
+    // Provider snapshots reconcile terminal Deployment/Node failures into the
+    // Replica row. Surface that failure immediately instead of waiting for the
+    // full Worker readiness timeout while the UI remains in validating.
+    const replicaState = await this.sql`SELECT observed_state FROM replicas WHERE id=${replicaId}`;
+    const observedReplicaState = String(replicaState[0]?.observed_state ?? "");
+    if (observedReplicaState === "failed") return this.pauseResult(row, "replica_provider_failed");
+    if (observedReplicaState === "terminated") return this.pauseResult(row, "replica_provider_ended");
+
+    // Direct ComfyUI replicas have no Worker Agent validation report. The
+    // endpoint registration produced by the Provider snapshot is the
+    // readiness gate; the dispatcher performs the ComfyUI capability probe
+    // before accepting a task.
+    if (desired.dispatchMode === "direct_comfyui") {
+      const endpoint = await this.sql`SELECT id FROM worker_endpoints
+        WHERE replica_id=${replicaId} AND status='active' ORDER BY generation DESC LIMIT 1`;
+      if (!endpoint[0]) return { outcome: "waiting", rolloutId: row.id, reason: "worker_endpoint" };
+      if (!["target_ready", "draining_old", "replacing"].includes(String(step.status))) {
+        await this.promoteTarget(row, desired, stepId, replicaId);
+        step = { ...step, status: "target_ready" };
+      }
+      if (!step.source_replica_id) {
+        await this.completeStep(row, stepId, replicaId);
+        return { outcome: "progressed", rolloutId: row.id };
+      }
+      const directSourceId = String(step.source_replica_id);
+      if (step.status === "target_ready") {
+        await this.sql`UPDATE replicas SET desired_state='draining', observed_state='drained', version=version+1,
+          updated_at=${timestamp.toISOString()} WHERE id=${directSourceId} AND desired_state<>'terminated'`;
+        await this.sql`UPDATE rollout_steps SET status='draining_old', version=version+1,
+          updated_at=${timestamp.toISOString()} WHERE id=${stepId}`;
+        return { outcome: "progressed", rolloutId: row.id };
+      }
+      const directSource = await this.sql`SELECT observed_state FROM replicas WHERE id=${directSourceId}`;
+      if (!["drained", "terminated"].includes(String(directSource[0]?.observed_state))) {
+        return { outcome: "waiting", rolloutId: row.id, reason: "direct_source_draining" };
+      }
+      const directTerminateKey = `rollout:${row.id}:${row.direction}:${String(step.ordinal)}:terminate`;
+      const directTerminate = await this.sql`SELECT * FROM provider_operations WHERE operation_key=${directTerminateKey}`;
+      if (!directTerminate[0]) {
+        const source = await this.sql`SELECT provider_resource_id FROM replicas WHERE id=${directSourceId}`;
+        if (!source[0]?.provider_resource_id) return this.pauseResult(row, "source_provider_resource_missing");
+        const operation = await this.operations.enqueue({
+          projectId: row.project_id,
+          provider: row.provider,
+          operationKey: directTerminateKey,
+          operationType: "terminate",
+          resourceType: "replica",
+          resourceId: directSourceId,
+          payload: { provider_resource_id: String(source[0].provider_resource_id) },
+          maximumAttempts: 8,
+        });
+        await this.sql`UPDATE rollout_steps SET status='replacing', terminate_operation_id=${operation.id},
+          version=version+1, updated_at=${timestamp.toISOString()} WHERE id=${stepId}`;
+        return { outcome: "progressed", rolloutId: row.id };
+      }
+      if (directTerminate[0].status === "failed") return this.pauseResult(row, "source_terminate_failed");
+      if (directTerminate[0].status !== "succeeded") return { outcome: "waiting", rolloutId: row.id, reason: "terminating" };
+      await this.completeStep(row, stepId, replicaId);
+      return { outcome: "progressed", rolloutId: row.id };
+    }
+
     const validation = await this.sql`SELECT * FROM worker_rollout_validation_reports
       WHERE rollout_step_id=${stepId} ORDER BY created_at DESC LIMIT 1`;
     if (!validation[0]) {
+      const validationDeadline =
+        new Date(String(step.created_at)).getTime() + strategy.readiness_timeout_seconds * 1000;
+      if (timestamp.getTime() >= validationDeadline) {
+        await this.pause(row, "worker_validation_timeout");
+        return { outcome: "paused", rolloutId: row.id, reason: "worker_validation_timeout" };
+      }
       await this.sql`UPDATE rollout_steps SET status='validating', version=version+1,
         updated_at=${timestamp.toISOString()} WHERE id=${stepId} AND status='provisioning'`;
       return { outcome: "waiting", rolloutId: row.id, reason: "worker_validation" };
@@ -260,14 +389,17 @@ export class RolloutController {
       await this.completeStep(row, stepId, replicaId);
       return { outcome: "progressed", rolloutId: row.id };
     }
-    const queued = await this.sql`SELECT count(*)::int AS count FROM tasks
-      WHERE model_release_id=${desired.sourceReleaseId} AND status IN ('queued','scheduling','provisioning')`;
+    const queued = desired.sourceReleaseId
+      ? await this.sql`SELECT count(*)::int AS count FROM tasks
+          WHERE model_release_id=${desired.sourceReleaseId} AND status IN ('queued','scheduling','provisioning')`
+      : [];
     if (Number(queued[0]?.count ?? 0) > 0) {
       return { outcome: "waiting", rolloutId: row.id, reason: "source_queue_draining" };
     }
     if (step.status === "target_ready") {
       await this.sql.begin(async (transaction) => {
         await transaction`UPDATE replicas SET desired_state='draining', version=version+1,
+          observed_state=CASE WHEN ${desired.dispatchMode}='direct_comfyui' THEN 'drained' ELSE observed_state END,
           updated_at=${timestamp.toISOString()} WHERE id=${sourceReplicaId} AND desired_state<>'terminated'`;
         await transaction`UPDATE workers SET desired_state='drain', status=CASE WHEN status='drained' THEN status ELSE 'draining' END,
           updated_at=${timestamp.toISOString()} WHERE replica_id=${sourceReplicaId}`;
@@ -279,8 +411,8 @@ export class RolloutController {
     const source = await this.sql`SELECT r.*, w.status AS worker_status FROM replicas r
       LEFT JOIN workers w ON w.replica_id=r.id WHERE r.id=${sourceReplicaId}`;
     if (
-      !["drained", "terminated"].includes(String(source[0]?.observed_state)) ||
-      source[0]?.worker_status !== "drained"
+      desired.dispatchMode !== "direct_comfyui" &&
+      (!["drained", "terminated"].includes(String(source[0]?.observed_state)) || source[0]?.worker_status !== "drained")
     ) {
       return { outcome: "waiting", rolloutId: row.id, reason: "worker_draining" };
     }
@@ -336,7 +468,7 @@ export class RolloutController {
         WORKER_IMAGE_DIGEST: desired.imageDigest,
         WORKER_INSTANCE_FINGERPRINT: `rollout-${createHash("sha256").update(key).digest("hex")}`,
         WORKER_GPU_SKU: row.gpu_sku,
-        WORKER_GPU_COUNT: "1",
+        WORKER_GPU_COUNT: String(row.gpu_count),
         WORKER_GPU_MEMORY_BYTES: String(desired.gpuMemoryBytes),
         MODEL_APP_RELEASE: desired.releaseId,
       },
@@ -360,10 +492,11 @@ export class RolloutController {
           ${timestamp.toISOString()}, ${timestamp.toISOString()}
         )`;
       await transaction`INSERT INTO replicas (
-          id, pool_id, release_id, provider, region_id, gpu_sku, image_digest, rollout_id, rollout_step_id,
+          id, pool_id, release_id, provider, region_id, gpu_sku, gpu_count, image_digest, rollout_id, rollout_step_id,
           desired_state, observed_state, rollout_reserved, version, last_observed_at, created_at, updated_at
         ) VALUES (
           ${replicaId}, ${row.pool_id}, ${desired.releaseId}, ${row.provider}, ${row.region_id}, ${row.gpu_sku},
+          ${row.gpu_count},
           ${desired.imageDigest}, ${row.id}, ${stepId}, 'provisioning', 'provisioning', true, 0,
           ${timestamp.toISOString()}, ${timestamp.toISOString()}, ${timestamp.toISOString()}
         )`;
@@ -382,6 +515,7 @@ export class RolloutController {
           source_replica_id: sourceReplicaId ?? null,
           target_replica_id: replicaId,
           image_digest: desired.imageDigest,
+          prewarm_skipped: row.strategy.skip_prewarm === true,
         },
       );
     });
@@ -407,28 +541,15 @@ export class RolloutController {
         version=version+1, updated_at=${timestamp.toISOString()} WHERE id=${replicaId} AND rollout_reserved=true`;
       await transaction`UPDATE rollout_steps SET status='target_ready', version=version+1,
         updated_at=${timestamp.toISOString()} WHERE id=${stepId}`;
-      const currentPool = await transaction`SELECT release_id FROM model_pools WHERE id=${row.pool_id} FOR UPDATE`;
-      if (String(currentPool[0]?.release_id) !== desired.releaseId) {
-        const currentAlias = await transaction`SELECT version FROM model_alias_versions
-          WHERE project_id=${row.project_id} AND alias=${row.alias} AND status='active' FOR UPDATE`;
-        if (currentAlias[0]) {
-          await transaction`UPDATE model_alias_versions SET status='superseded'
-            WHERE project_id=${row.project_id} AND alias=${row.alias} AND status='active'`;
-        }
-        await transaction`INSERT INTO model_alias_versions (
-            id, project_id, alias, model_id, release_id, version, status, reason, created_by, created_at
-          ) VALUES (
-            ${id("aliasver")}, ${row.project_id}, ${row.alias}, ${row.model_id}, ${desired.releaseId},
-            ${Number(currentAlias[0]?.version ?? 0) + 1}, 'active', 'rollout target validated',
-            'rollout-controller', ${timestamp.toISOString()}
-          )`;
-        await transaction`UPDATE model_releases SET accept_new_tasks=false WHERE model_id=${row.model_id}`;
-        await transaction`UPDATE model_releases SET accept_new_tasks=true, accept_existing_tasks=true
-          WHERE id=${desired.releaseId}`;
-        await transaction`UPDATE model_releases SET accept_existing_tasks=true WHERE id=${desired.sourceReleaseId}`;
-        await transaction`UPDATE model_pools SET release_id=${desired.releaseId}, version=version+1,
-          updated_at=${timestamp.toISOString()} WHERE id=${row.pool_id}`;
-      }
+      await transaction`INSERT INTO pool_deployments (
+          pool_id, project_id, release_id, image_digest, accept_new_tasks, accept_existing_tasks, version, updated_at, created_at
+        ) VALUES (
+          ${row.pool_id}, ${row.project_id}, ${desired.releaseId}, ${desired.imageDigest}, true, true, 1,
+          ${timestamp.toISOString()}, ${timestamp.toISOString()}
+        ) ON CONFLICT (pool_id) DO UPDATE SET
+          release_id=EXCLUDED.release_id, image_digest=EXCLUDED.image_digest,
+          accept_new_tasks=true, accept_existing_tasks=true,
+          version=pool_deployments.version+1, updated_at=EXCLUDED.updated_at`;
       await transaction`UPDATE model_rollouts SET status=${row.direction === "rollback" ? "rolling_back" : "rolling"},
         version=version+1, updated_at=${timestamp.toISOString()} WHERE id=${row.id}`;
       await this.event(
@@ -480,9 +601,11 @@ export class RolloutController {
   private async complete(row: RolloutRow, releaseId: string, sourceReleaseId: string): Promise<void> {
     const timestamp = this.now();
     await this.sql.begin(async (transaction) => {
-      await transaction`UPDATE model_releases SET accept_existing_tasks=false WHERE id=${sourceReleaseId}
-        AND NOT EXISTS (SELECT 1 FROM tasks WHERE model_release_id=${sourceReleaseId}
-          AND status NOT IN ('completed','failed','canceled','expired'))`;
+      if (sourceReleaseId && sourceReleaseId !== releaseId) {
+        await transaction`UPDATE model_releases SET accept_existing_tasks=false WHERE id=${sourceReleaseId}
+          AND NOT EXISTS (SELECT 1 FROM tasks WHERE model_release_id=${sourceReleaseId}
+            AND status NOT IN ('completed','failed','canceled','expired'))`;
+      }
       await transaction`UPDATE model_rollouts SET status=${row.direction === "rollback" ? "rolled_back" : "completed"},
         version=version+1, completed_at=${timestamp.toISOString()}, updated_at=${timestamp.toISOString()}
         WHERE id=${row.id}`;

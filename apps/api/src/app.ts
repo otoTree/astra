@@ -25,6 +25,7 @@ import {
   imageEditSchema,
   imageGenerationSchema,
   modelCreateSchema,
+  modelDeleteSchema,
   modelListQuerySchema,
   modelUpdateSchema,
   policyImpactPreviewSchema,
@@ -32,11 +33,14 @@ import {
   policyRollbackSchema,
   policyValidationSchema,
   poolCreateSchema,
+  poolDeleteSchema,
   poolUpdateSchema,
   prepareOutputsSchema,
   providerCredentialRevokeSchema,
   providerCredentialUpdateSchema,
   providerSyncRequestSchema,
+  replicaBatchReclaimSchema,
+  replicaReclaimSchema,
   regionPolicyConfigurationSchema,
   releaseApprovalSchema,
   releaseCreateSchema,
@@ -48,7 +52,8 @@ import {
   taskListQuerySchema,
   taskStatusSchema,
   videoEditSchema,
-  videoGenerationSchema,
+  type videoGenerationSchema,
+  videoGenerationApiSchema,
   workerHeartbeatSchema,
   workerLeaseRequestSchema,
   workerRegistrationSchema,
@@ -71,7 +76,7 @@ import type { WorkerControlService } from "./worker-control-service.ts";
 
 export type ApiTrustDomain = "public" | "admin" | "worker-control";
 export type PublicTaskUseCases = Pick<TaskService, "ready" | "create" | "list" | "get" | "cancel" | "listModels">;
-export type PublicFileUseCases = Pick<FileService, "reserve" | "complete" | "get" | "contentUrl">;
+export type PublicFileUseCases = Pick<FileService, "reserve" | "complete" | "get" | "contentUrl"> & Partial<Pick<FileService, "importUrl">>;
 export type ReadinessProbe = Readonly<{ ready(): Promise<boolean> }>;
 export type PublicApiSecurity = Readonly<{
   authenticator: PublicRequestAuthenticator;
@@ -206,6 +211,18 @@ function serviceError(request: Request, error: unknown): Response {
     daily_upload_quota_exceeded: 429,
     active_file_storage_quota_exceeded: 429,
     file_too_large: 413,
+    dispatch_claim_conflict: 409,
+    endpoint_unavailable: 503,
+    comfy_prompt_rejected: 502,
+    history_timeout: 504,
+    comfy_output_missing: 502,
+    direct_comfyui_experimental_only: 409,
+    invalid_asset_url: 422,
+    asset_url_private_host: 422,
+    asset_url_unavailable: 422,
+    asset_url_type_mismatch: 422,
+    asset_url_too_large: 413,
+    url_input_unavailable: 503,
   };
   const code = statuses[candidate] === undefined ? "internal_error" : candidate;
   const retryable = code === "internal_error" || code === "media_validator_unavailable";
@@ -274,6 +291,35 @@ function parseJson<S extends z.ZodTypeAny>(
       value: undefined,
       response: errorResponse(requestId(request), 400, "invalid_json", "Request body must be valid JSON"),
     }));
+}
+
+async function enrichTaskOutputs(task: Awaited<ReturnType<TaskService["get"]>> | Record<string, unknown>, fileService: PublicFileUseCases, projectId: string) {
+  const ids = Array.isArray((task as { output_file_ids?: unknown }).output_file_ids)
+    ? ((task as { output_file_ids: unknown[] }).output_file_ids).map(String)
+    : [];
+  if (ids.length === 0) return task;
+  const outputFiles = await Promise.all(ids.map(async (fileId) => {
+    const file = await fileService.get(projectId, fileId);
+    if (!file) return undefined;
+    let url: string | undefined;
+    try { url = await fileService.contentUrl(projectId, fileId); } catch { url = undefined; }
+    return { file_id: fileId, ...(url ? { url } : {}), content_type: String(file.content_type), size_bytes: Number(file.size_bytes), sha256: String(file.sha256), media: file.media ?? null };
+  }));
+  return { ...task, output_files: outputFiles.filter((value): value is NonNullable<typeof value> => Boolean(value)) };
+}
+
+async function normalizeVideoUrls(
+  context: ProjectContext,
+  input: z.infer<typeof videoGenerationApiSchema>,
+  fileService: PublicFileUseCases,
+): Promise<z.infer<typeof videoGenerationSchema>> {
+  const files = await Promise.all(input.input_files.map(async (file) => {
+    if (file.file_id) return { file_id: file.file_id, type: file.type, role: file.role };
+    if (!file.url || !fileService.importUrl) throw new Error("url_input_unavailable");
+    const fileId = await fileService.importUrl(context, file.url, file.type as "image" | "video" | "audio");
+    return { file_id: fileId, type: file.type, role: file.role };
+  }));
+  return { ...input, input_files: files } as z.infer<typeof videoGenerationSchema>;
 }
 
 export function createPublicApi(
@@ -406,7 +452,7 @@ export function createPublicApi(
   app.post("/v1/videos/generations", async (c) => {
     const selected = await authorize(c.req.raw, "generations:create");
     if (selected instanceof Response) return selected;
-    const parsed = await parseJson(videoGenerationSchema, c.req.raw);
+    const parsed = await parseJson(videoGenerationApiSchema, c.req.raw);
     if (parsed.response) return parsed.response;
     if (!parsed.value)
       return errorResponse(requestId(c.req.raw), 422, "invalid_request", "Request body failed schema validation");
@@ -428,16 +474,17 @@ export function createPublicApi(
     );
     if (limited) return limited;
     try {
+      const normalized = await normalizeVideoUrls(selected, parsed.value, fileService);
       const result = await taskService.create(
         selected,
-        parsed.value,
+        normalized,
         "video",
         "generation",
         "/v1/videos/generations",
         key,
         requestId(c.req.raw),
       );
-      return c.json(result.task, 202, result.replayed ? { "Idempotent-Replayed": "true" } : undefined);
+      return c.json(await enrichTaskOutputs(result.task, fileService, selected.projectId), 202, result.replayed ? { "Idempotent-Replayed": "true" } : undefined);
     } catch (error) {
       return serviceError(c.req.raw, error);
     }
@@ -602,8 +649,7 @@ export function createPublicApi(
       );
     }
     try {
-      return c.json(
-        await taskService.list(selected, {
+      const listed = await taskService.list(selected, {
           limit: parsed.data.limit,
           ...(parsed.data.after ? { after: parsed.data.after } : {}),
           ...(parsed.data.type ? { type: parsed.data.type } : {}),
@@ -616,8 +662,8 @@ export function createPublicApi(
           ...(parsed.data.created_before !== undefined
             ? { createdBefore: new Date(parsed.data.created_before * 1000) }
             : {}),
-        }),
-      );
+        });
+      return c.json({ ...listed, data: await Promise.all(listed.data.map((task) => enrichTaskOutputs(task, fileService, selected.projectId))) });
     } catch (error) {
       return serviceError(c.req.raw, error);
     }
@@ -649,7 +695,7 @@ export function createPublicApi(
     if (selected instanceof Response) return selected;
     try {
       const task = await taskService.get(selected, c.req.param("id"));
-      return task ? c.json(task) : errorResponse(requestId(c.req.raw), 404, "task_not_found", "Task not found");
+      return task ? c.json(await enrichTaskOutputs(task, fileService, selected.projectId)) : errorResponse(requestId(c.req.raw), 404, "task_not_found", "Task not found");
     } catch (error) {
       return serviceError(c.req.raw, error);
     }
@@ -661,7 +707,7 @@ export function createPublicApi(
     if (parsed.response) return parsed.response;
     try {
       const task = await taskService.cancel(selected, c.req.param("id"), requestId(c.req.raw));
-      return task ? c.json(task) : errorResponse(requestId(c.req.raw), 404, "task_not_found", "Task not found");
+      return task ? c.json(await enrichTaskOutputs(task, fileService, selected.projectId)) : errorResponse(requestId(c.req.raw), 404, "task_not_found", "Task not found");
     } catch (error) {
       return serviceError(c.req.raw, error);
     }
@@ -849,14 +895,14 @@ export function createAdminApi(
     return undefined;
   };
   const managementResponse = (
-    result: Readonly<{ status: number; body: Record<string, unknown>; replayed: boolean }>,
+    result: Readonly<{ status: number; body: Record<string, unknown>; replayed?: boolean }>,
   ): Response =>
     new Response(JSON.stringify(result.body), {
       status: result.status,
       headers: {
         "content-type": "application/json; charset=UTF-8",
         "cache-control": "no-store",
-        "Idempotency-Replayed": String(result.replayed),
+        "Idempotency-Replayed": String(result.replayed ?? false),
       },
     });
   const management = (): AdminManagementService => {
@@ -997,6 +1043,47 @@ export function createAdminApi(
   listRoute("/admin/v1/policy-previews", "policy_previews");
   listRoute("/admin/v1/release-approvals", "release_approvals");
   listRoute("/admin/v1/capacity-plans", "capacity_plans");
+  listRoute("/admin/v1/worker-endpoints", "worker_endpoints");
+  listRoute("/admin/v1/dispatch-attempts", "dispatch_attempts");
+
+  app.post("/admin/v1/replicas/reclaim", async (c) => {
+    const mutation = await mutationContext(c.req.raw, "workers:drain");
+    if (mutation instanceof Response) return mutation;
+    const parsed = await parseJson(replicaBatchReclaimSchema, c.req.raw);
+    if (parsed.response) return parsed.response;
+    try {
+      return managementResponse(
+        await management().reclaimReplicas(
+          mutation.actor,
+          mutation.metadata,
+          mutation.key,
+          parsed.value.replica_ids,
+          parsed.value.reason,
+        ),
+      );
+    } catch (error) {
+      return serviceError(c.req.raw, error);
+    }
+  });
+  app.post("/admin/v1/replicas/:id/reclaim", async (c) => {
+    const mutation = await mutationContext(c.req.raw, "workers:drain");
+    if (mutation instanceof Response) return mutation;
+    const parsed = await parseJson(replicaReclaimSchema, c.req.raw);
+    if (parsed.response) return parsed.response;
+    try {
+      return managementResponse(
+        await management().reclaimReplicas(
+          mutation.actor,
+          mutation.metadata,
+          mutation.key,
+          [c.req.param("id")],
+          parsed.value.reason,
+        ),
+      );
+    } catch (error) {
+      return serviceError(c.req.raw, error);
+    }
+  });
   listRoute("/admin/v1/api-keys", "api_keys", "identity:admin");
 
   app.post("/admin/v1/api-keys", async (c) => {
@@ -1118,6 +1205,27 @@ export function createAdminApi(
       return serviceError(c.req.raw, error);
     }
   });
+  app.delete("/admin/v1/models/:id", async (c) => {
+    const mutation = await mutationContext(c.req.raw, "releases:write");
+    if (mutation instanceof Response) return mutation;
+    const parsed = await parseJson(modelDeleteSchema, c.req.raw);
+    if (parsed.response) return parsed.response;
+    const precondition = requireVersion(c.req.raw, parsed.value.expected_version);
+    if (precondition) return precondition;
+    try {
+      return managementResponse(
+        await management().deleteModel(
+          mutation.actor,
+          mutation.metadata,
+          mutation.key,
+          c.req.param("id"),
+          parsed.value,
+        ),
+      );
+    } catch (error) {
+      return serviceError(c.req.raw, error);
+    }
+  });
   app.post("/admin/v1/releases", async (c) => {
     const mutation = await mutationContext(c.req.raw, "releases:write");
     if (mutation instanceof Response) return mutation;
@@ -1188,6 +1296,21 @@ export function createAdminApi(
     try {
       return managementResponse(
         await management().updatePool(mutation.actor, mutation.metadata, mutation.key, c.req.param("id"), parsed.value),
+      );
+    } catch (error) {
+      return serviceError(c.req.raw, error);
+    }
+  });
+  app.delete("/admin/v1/pools/:id", async (c) => {
+    const mutation = await mutationContext(c.req.raw, "policies:write");
+    if (mutation instanceof Response) return mutation;
+    const parsed = await parseJson(poolDeleteSchema, c.req.raw);
+    if (parsed.response) return parsed.response;
+    const precondition = requireVersion(c.req.raw, parsed.value.expected_version);
+    if (precondition) return precondition;
+    try {
+      return managementResponse(
+        await management().deletePool(mutation.actor, mutation.metadata, mutation.key, c.req.param("id"), parsed.value),
       );
     } catch (error) {
       return serviceError(c.req.raw, error);
@@ -1333,7 +1456,9 @@ export function createAdminApi(
     if (mutation instanceof Response) return mutation;
     const parsed = await parseJson(rolloutPreviewSchema, c.req.raw);
     if (parsed.response) return parsed.response;
-    const precondition = requireVersion(c.req.raw, parsed.value.expected_pool_version);
+    const precondition = parsed.value.expected_pool_version === undefined
+      ? undefined
+      : requireVersion(c.req.raw, parsed.value.expected_pool_version);
     if (precondition) return precondition;
     try {
       return managementResponse(
@@ -1348,7 +1473,9 @@ export function createAdminApi(
     if (mutation instanceof Response) return mutation;
     const parsed = await parseJson(rolloutCreateSchema, c.req.raw);
     if (parsed.response) return parsed.response;
-    const precondition = requireVersion(c.req.raw, parsed.value.expected_pool_version);
+    const precondition = parsed.value.expected_pool_version === undefined
+      ? undefined
+      : requireVersion(c.req.raw, parsed.value.expected_pool_version);
     if (precondition) return precondition;
     try {
       return managementResponse(

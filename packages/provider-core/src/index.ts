@@ -35,8 +35,12 @@ export type ProviderRegion = Readonly<{
 export type ProviderCapacityOffer = Readonly<{
   region: string;
   gpuSku: string;
+  /** Number of GPUs attached to one provider machine shape. */
+  gpuCount?: number;
   gpuMemoryBytes: number;
+  /** Number of instances currently creatable for this exact machine shape. */
   availableReplicas: number;
+  /** Minor currency units per GPU hour. */
   pricePerGpuHourMinor: number;
   currency: string;
   observedAt: Date;
@@ -68,6 +72,15 @@ export type ProviderObservedObject = Readonly<{
   imageReference?: string;
   observedAt: Date;
   attributes: Readonly<Record<string, string | number | boolean | null>>;
+  endpoints?: readonly ProviderEndpoint[];
+}>;
+
+export type ProviderEndpoint = Readonly<{
+  scheme: "http" | "https";
+  host: string;
+  port: number;
+  baseUrl: string;
+  source: "provider_remote_port" | "manual" | "discovered";
 }>;
 
 export type ProviderObservationPage = Readonly<{
@@ -96,6 +109,7 @@ export type ProviderImageWarmup = Readonly<{
   imageDigest: string;
   region: string;
   gpuSku: string;
+  gpuCount?: number;
   state: "requested" | "pulling" | "validating" | "ready" | "failed";
 }>;
 
@@ -104,7 +118,9 @@ export type ProviderReplica = Readonly<{
   provider: string;
   region: string;
   gpuSku: string;
+  gpuCount?: number;
   imageDigest: string;
+  endpoints?: readonly ProviderEndpoint[];
   state: "provisioning" | "ready" | "draining" | "unknown" | "terminated";
 }>;
 
@@ -137,7 +153,13 @@ export type ProviderUsage = Readonly<{
 export interface ProviderAdapter {
   getResourceSnapshot(context: ProviderOperationContext): Promise<ProviderResourceSnapshot>;
   prewarmImage(
-    input: Readonly<{ imageDigest: string; imageReference?: string; region: string; gpuSku: string }>,
+    input: Readonly<{
+      imageDigest: string;
+      imageReference?: string;
+      region: string;
+      gpuSku: string;
+      gpuCount?: number;
+    }>,
     context: ProviderOperationContext,
   ): Promise<ProviderImageWarmup>;
   provisionReplica(
@@ -146,7 +168,12 @@ export interface ProviderAdapter {
       imageReference?: string;
       region: string;
       gpuSku: string;
+      gpuCount?: number;
       environment?: Readonly<Record<string, string>>;
+      comfyuiPort?: number;
+      remotePorts?: readonly number[];
+      healthChecks?: readonly Readonly<Record<string, unknown>>[];
+      command?: readonly string[];
     }>,
     context: ProviderOperationContext,
   ): Promise<ProviderReplica>;
@@ -168,7 +195,13 @@ export interface ProviderAdapter {
 
 export interface ProviderResourceOperator {
   prewarmImage(
-    input: Readonly<{ imageDigest: string; imageReference?: string; region: string; gpuSku: string }>,
+    input: Readonly<{
+      imageDigest: string;
+      imageReference?: string;
+      region: string;
+      gpuSku: string;
+      gpuCount?: number;
+    }>,
     context: ProviderOperationContext,
   ): Promise<ProviderImageWarmup>;
   provisionReplica(
@@ -177,7 +210,12 @@ export interface ProviderResourceOperator {
       imageReference?: string;
       region: string;
       gpuSku: string;
+      gpuCount?: number;
       environment?: Readonly<Record<string, string>>;
+      comfyuiPort?: number;
+      remotePorts?: readonly number[];
+      healthChecks?: readonly Readonly<Record<string, unknown>>[];
+      command?: readonly string[];
     }>,
     context: ProviderOperationContext,
   ): Promise<ProviderReplica>;

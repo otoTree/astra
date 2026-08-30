@@ -60,6 +60,7 @@ const toCapacitySnapshot = (
   arrivalGpuSecondsPerSecondP75: 0,
   approvedMaxConcurrency: source.approvedMaxConcurrency,
   replicaGpuSku: source.gpuSku,
+  ...(source.gpuCount === undefined ? {} : { replicaGpuCount: source.gpuCount }),
   replicaProvider: source.provider,
   offers: source.offers,
   budgetRemainingMinor: Number(source.policy.daily_limit_minor ?? Number.MAX_SAFE_INTEGER),

@@ -28,8 +28,14 @@ export type GongjiReadClientOptions = Readonly<{
 export type GongjiResourceSelection = Readonly<{
   mark: string;
   regionName: string;
+  availableInstances: number;
   resource: Readonly<Record<string, string | number | null>>;
 }>;
+
+// PostgreSQL normalizes non-reference provider regions as `<provider>:<id>`
+// to keep IDs globally unique. Gongji's transport still expects the raw
+// supplier region tag in both query results and create requests.
+const rawRegionId = (region: string): string => (region.startsWith("gongji:") ? region.slice("gongji:".length) : region);
 
 type JsonObject = Record<string, unknown>;
 type RequestOptions = Readonly<{ suppressCircuitBreak?: boolean }>;
@@ -143,21 +149,31 @@ export class GongjiReadClient implements ProviderObservationReader {
   async selectResource(
     region: string,
     gpuSku: string,
-    context: ProviderOperationContext,
+    gpuCountOrContext: number | ProviderOperationContext,
+    contextMaybe?: ProviderOperationContext,
   ): Promise<GongjiResourceSelection> {
+    const gpuCount = typeof gpuCountOrContext === "number" ? gpuCountOrContext : 1;
+    const context = typeof gpuCountOrContext === "number" ? contextMaybe : gpuCountOrContext;
+    if (!context) throw new ProviderError("invalid_provider_response", false);
+    const supplierRegion = rawRegionId(region);
     const raw = await this.get(paths.resources, { task_type: "Deployment", device_type: "GpuDevice" }, context);
     if (!raw || typeof raw !== "object") throw new ProviderError("invalid_provider_response", false);
     const data = (raw as JsonObject).data;
     const results = data && typeof data === "object" ? (data as JsonObject).results : undefined;
     if (!Array.isArray(results)) throw new ProviderError("invalid_provider_response", false);
+    const candidates: Array<GongjiResourceSelection & Readonly<{ price: number }>> = [];
     for (const item of results) {
       if (!item || typeof item !== "object") continue;
       const record = item as JsonObject;
       if (String(record.gpu_name ?? "") !== gpuSku || !Array.isArray(record.regions)) continue;
+      if (Number(record.gpu_count) !== gpuCount) continue;
       for (const candidate of record.regions) {
         if (!candidate || typeof candidate !== "object") continue;
         const regionRecord = candidate as JsonObject;
-        if (String(regionRecord.region ?? "") !== region) continue;
+        if (String(regionRecord.region ?? "") !== supplierRegion) continue;
+        const inventory = Number(regionRecord.inventory);
+        const price = Number(regionRecord.discount_price ?? regionRecord.price);
+        if (!Number.isFinite(inventory) || inventory <= 0 || !Number.isFinite(price) || price < 0) continue;
         const markRecord = regionRecord.mark;
         if (!markRecord || typeof markRecord !== "object" || Array.isArray(markRecord)) {
           throw new ProviderError("invalid_provider_response", false);
@@ -167,13 +183,39 @@ export class GongjiReadClient implements ProviderObservationReader {
         if (!mark || !resource || typeof resource !== "object" || Array.isArray(resource)) {
           throw new ProviderError("invalid_provider_response", false);
         }
+        const resourceRecord = resource as JsonObject;
+        if (
+          String(resourceRecord.region ?? "") !== supplierRegion ||
+          String(resourceRecord.gpu_name ?? "") !== gpuSku ||
+          Number(resourceRecord.gpu_count) !== gpuCount
+        ) {
+          throw new ProviderError("invalid_provider_response", false);
+        }
         const normalized = Object.fromEntries(
-          Object.entries(resource as JsonObject).flatMap(([key, value]) =>
+          Object.entries(resourceRecord).flatMap(([key, value]) =>
             typeof value === "string" || typeof value === "number" || value === null ? [[key, value]] : [],
           ),
         );
-        return { mark, regionName: String(regionRecord.region_name ?? region), resource: normalized };
+        candidates.push({
+          mark,
+          regionName: String(regionRecord.region_name ?? region),
+          availableInstances: Math.trunc(inventory),
+          resource: normalized,
+          price,
+        });
       }
+    }
+    candidates.sort(
+      (left, right) =>
+        left.price - right.price ||
+        right.availableInstances - left.availableInstances ||
+        Number(right.resource.cpu_cores ?? 0) - Number(left.resource.cpu_cores ?? 0) ||
+        Number(right.resource.memory ?? 0) - Number(left.resource.memory ?? 0),
+    );
+    const selected = candidates[0];
+    if (selected) {
+      const { price: _price, ...selection } = selected;
+      return selection;
     }
     throw new ProviderError("inventory_exhausted", true, 30);
   }
