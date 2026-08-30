@@ -19,6 +19,7 @@ docker compose --env-file .env.local -p astra-local -f deploy/compose/docker-com
 - Model App: `http://127.0.0.1:49000`
 - Media Validator: `http://127.0.0.1:54103`
 - Event Relay health/metrics: `http://127.0.0.1:54112`
+- Worker Dispatcher health: `http://127.0.0.1:54115`
 - Provider Controller health/metrics: `http://127.0.0.1:54111`
 - PostgreSQL: `localhost:55432`
 - Redis Cluster seed: `localhost:56379`
@@ -44,7 +45,7 @@ bun run test:integration:events
 
 使用仓库外 PostgreSQL、Redis 和 S3 的集成测试环境可以把控制面收敛为四个长期运行的部署单元：
 
-1. `astra-control-plane` 使用 `bun run scripts/run-local-control-plane-bundle.ts`，在一个容器中监管 Public API、Admin API、Worker Control API、Scheduler、Provider Controller、Event Relay 和 File Sweeper；统一入口 `CONTROL_PLANE_PORT=8080` 按 `/v1`、`/admin/v1`、`/internal/v1` 转发到三个隔离 API 进程。
+1. `astra-control-plane` 使用 `bun run scripts/run-local-control-plane-bundle.ts`，在一个容器中监管 Public API、Admin API、Worker Control API、Scheduler、Provider Controller、Event Relay、File Sweeper 和 Worker Dispatcher；统一入口 `CONTROL_PLANE_PORT=8080` 按 `/v1`、`/admin/v1`、`/internal/v1` 转发到三个隔离 API 进程，Dispatcher 健康端口为 `4115`。
 2. `astra-media-validator` 只在内部网络监听 `4113`。
 3. `astra-admin-web` 在 `8080` 提供页面。同源模式通过 `ADMIN_API_URL=http://astra-control-plane:4101` 代理 `/admin/v1`；Web 与 API 分域时设置 `ADMIN_API_PUBLIC_URL=https://<admin-api-domain>`，浏览器直接访问 Admin API。
 4. `astra-h3-worker-bundle` 不开放入站端口，主动连接 Control Plane 的 Worker Control API。

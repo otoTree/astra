@@ -8,8 +8,8 @@ COPY packages ./packages
 COPY model-workers ./model-workers
 COPY scripts ./scripts
 RUN bun install --frozen-lockfile
-ENV ASTRA_ENV=production \
+ENV ASTRA_ENV=local \
     ASTRA_LOG_LEVEL=info
-EXPOSE 8080
+EXPOSE 8080 4115
 USER bun
 CMD ["bun", "run", "scripts/run-local-control-plane-bundle.ts"]
