@@ -68,6 +68,9 @@ controlPlaneDeployments:
   - name: event-relay
     command: ["bun", "run", "apps/event-relay/src/main.ts"]
     port: 4112
+  - name: worker-dispatcher
+    command: ["bun", "run", "apps/worker-dispatcher/src/main.ts"]
+    port: 4115
 
 env:
   ASTRA_ENV: production

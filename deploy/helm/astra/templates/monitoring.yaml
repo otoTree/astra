@@ -52,7 +52,7 @@ spec:
       interval: {{ .Values.monitoring.prometheusRule.evaluationInterval | quote }}
       rules:
         - alert: AstraControlPlaneUnavailable
-          expr: up{service=~"{{ include "astra.fullname" . }}-(public-api|admin-api|worker-control-api|scheduler|provider-controller|event-relay)"} == 0
+          expr: up{service=~"{{ include "astra.fullname" . }}-(public-api|admin-api|worker-control-api|scheduler|provider-controller|event-relay|worker-dispatcher)"} == 0
           for: 5m
           labels:
             severity: critical

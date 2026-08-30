@@ -138,6 +138,19 @@ logger("started", {
   task_filter: allowedTaskIds.size > 0 ? "explicit_allowlist" : "all_reserved_direct_attempts",
   allowlisted_task_count: allowedTaskIds.size,
 });
+const metricsPort = Number(process.env.WORKER_DISPATCHER_METRICS_PORT ?? 4115);
+if (!Number.isInteger(metricsPort) || metricsPort < 1 || metricsPort > 65535) {
+  throw new Error("WORKER_DISPATCHER_METRICS_PORT must be a valid port");
+}
+const metricsServer = Bun.serve({
+  port: metricsPort,
+  fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/health/live") return Response.json({ status: "live", component: "worker-dispatcher" });
+    if (path === "/health/ready") return Response.json({ status: "ready", component: "worker-dispatcher" });
+    return new Response("not_found", { status: 404 });
+  },
+});
 const abort = new AbortController();
 process.on("SIGINT", () => abort.abort());
 process.on("SIGTERM", () => abort.abort());
@@ -150,5 +163,6 @@ while (!abort.signal.aborted) {
   }
   await Bun.sleep(500);
 }
+metricsServer.stop(true);
 await s3.destroy();
 await sql.end();
