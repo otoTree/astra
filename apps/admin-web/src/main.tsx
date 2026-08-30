@@ -1088,6 +1088,7 @@ function ModelPoolPanel({
       {
         gpu_targets: targets,
         execution_mode: values.get("execution_mode"),
+        dispatch_mode: values.get("dispatch_mode"),
         reason: values.get("reason"),
       },
       crypto.randomUUID(),
@@ -1119,6 +1120,7 @@ function ModelPoolPanel({
         expected_version: version,
         gpu_targets: targets,
         execution_mode: values.get("execution_mode"),
+        dispatch_mode: values.get("dispatch_mode"),
         reason,
       },
       crypto.randomUUID(),
@@ -1298,6 +1300,13 @@ function ModelPoolPanel({
               </select>
             </label>
             <label>
+              派发模式
+              <select name="dispatch_mode" defaultValue="worker_agent">
+                <option value="direct_comfyui">Direct ComfyUI（公网端点）</option>
+                <option value="worker_agent">Worker Agent（出站拉取）</option>
+              </select>
+            </label>
+            <label>
               创建原因
               <input required minLength={8} name="reason" placeholder="例如：为 H3 配置 H20 在线池" />
             </label>
@@ -1336,6 +1345,17 @@ function ModelPoolPanel({
               >
                 <option value="deployment">在线服务</option>
                 <option value="batch">批处理</option>
+              </select>
+            </label>
+            <label>
+              派发模式
+              <select
+                name="dispatch_mode"
+                defaultValue={text(selected.dispatch_mode, "worker_agent")}
+                disabled={selected.status !== "disabled"}
+              >
+                <option value="direct_comfyui">Direct ComfyUI（公网端点）</option>
+                <option value="worker_agent">Worker Agent（出站拉取）</option>
               </select>
             </label>
             <label>
