@@ -1397,7 +1397,8 @@ export class AdminManagementService {
           source.model_id, source.alias,
           COALESCE(source.image_digest, target.image_digest) AS source_image_digest,
           target.image_digest AS target_image_digest,
-          target.status AS target_status, target.manifest AS target_manifest
+          target.status AS target_status, target.manifest AS target_manifest,
+          target.dispatch_mode AS target_dispatch_mode
         FROM model_pools p
         LEFT JOIN pool_deployments d ON d.pool_id=p.id
         LEFT JOIN model_releases source ON source.id=COALESCE(d.release_id, p.release_id)
@@ -1410,6 +1411,9 @@ export class AdminManagementService {
       if (Number(pool.version) !== input.expected_pool_version) throw new AdminManagementError("version_conflict", 409);
       if (String(pool.status) !== "active") throw new AdminManagementError("rollout_pool_not_active", 422);
       if (String(pool.target_status) !== "approved") throw new AdminManagementError("approved_release_not_found", 422);
+      if (String(pool.dispatch_mode ?? "worker_agent") !== String(pool.target_dispatch_mode ?? "worker_agent")) {
+        throw new AdminManagementError("rollout_dispatch_mode_mismatch", 422);
+      }
       const active = await transaction`SELECT id FROM model_rollouts WHERE pool_id=${input.pool_id}
         AND status IN ('pending','validating','rolling','paused','rolling_back') LIMIT 1`;
       if (active[0]) throw new AdminManagementError("rollout_already_active", 409);

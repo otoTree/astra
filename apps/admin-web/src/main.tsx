@@ -57,6 +57,7 @@ const releaseErrorMessage = (cause: unknown, fallback: string): string => {
     approved_release_not_found: "Release 不存在、尚未批准，或不属于当前模型。",
     alias_not_found: "模型 alias 不存在，请刷新后重试。",
     rollout_pool_not_active: "目标 GPU Pool 当前已停用，请先在容量页启用后再发布。",
+    rollout_dispatch_mode_mismatch: "Release 与 GPU Pool 的派发模式不一致，请选择相同模式的 Pool。",
     rollout_target_not_found: "目标 GPU Pool 不存在或已被删除，请刷新后重试。",
     release_policy_incomplete: "目标 GPU Pool 尚未发布完整的容量、预算、区域和重试策略。",
     rollout_already_active: "目标 GPU Pool 已有发布任务，请等待当前发布完成。",
@@ -1027,6 +1028,7 @@ function ModelPoolPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [autoOpened, setAutoOpened] = useState(false);
+  const [createDispatchMode, setCreateDispatchMode] = useState<"worker_agent" | "direct_comfyui">("worker_agent");
   const inventoryGroups = useMemo(() => {
     const groups = new Map<string, Row[]>();
     for (const row of inventory) {
@@ -1058,6 +1060,27 @@ function ModelPoolPanel({
       setAutoOpened(true);
     }
   }, [autoOpened, canManage, initialReleaseId]);
+  useEffect(() => {
+    let cancelled = false;
+    if (!initialReleaseId) {
+      setCreateDispatchMode("worker_agent");
+      return () => {
+        cancelled = true;
+      };
+    }
+    void api<ListResponse>("/admin/v1/releases?limit=200")
+      .then((response) => {
+        if (cancelled) return;
+        const release = response.data.find((row) => text(row.id) === initialReleaseId);
+        setCreateDispatchMode(text(release?.dispatch_mode, "worker_agent") === "direct_comfyui" ? "direct_comfyui" : "worker_agent");
+      })
+      .catch(() => {
+        if (!cancelled) setCreateDispatchMode("worker_agent");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialReleaseId]);
   const targetsFrom = (values: FormData) =>
     values.getAll("gpu_target").flatMap((value) => {
       const [provider, region_id, gpu_sku, gpuCountValue] = String(value).split("|");
@@ -1301,7 +1324,7 @@ function ModelPoolPanel({
             </label>
             <label>
               派发模式
-              <select name="dispatch_mode" defaultValue="worker_agent">
+              <select name="dispatch_mode" value={createDispatchMode} onChange={(event) => setCreateDispatchMode(event.target.value as "worker_agent" | "direct_comfyui")}>
                 <option value="direct_comfyui">Direct ComfyUI（公网端点）</option>
                 <option value="worker_agent">Worker Agent（出站拉取）</option>
               </select>
